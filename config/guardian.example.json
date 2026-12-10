@@ -1,0 +1,17 @@
+{
+  "interval": 30,
+  "allow_ports": [],
+  "allow_processes": [
+    "systemd-resolved",
+    "avahi-daemon",
+    "cupsd",
+    "sshd",
+    "NetworkManager",
+    "pipewire",
+    "wireplumber",
+    "gnome-shell"
+  ],
+  "expected_vpn": false,
+  "failed_auth_threshold": 10,
+  "max_events_in_panel": 8
+}
