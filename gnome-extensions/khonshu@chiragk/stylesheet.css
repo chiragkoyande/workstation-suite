@@ -1,0 +1,24 @@
+.khonshu-panel-box {
+    spacing: 6px;
+}
+
+.khonshu-header-title {
+    font-weight: 700;
+    font-size: 1.05em;
+}
+
+.khonshu-header-sub {
+    font-size: 0.86em;
+    opacity: 0.78;
+}
+
+.khonshu-quote {
+    font-size: 0.9em;
+    opacity: 0.88;
+}
+
+.khonshu-cmd-entry {
+    min-width: 260px;
+    border-radius: 8px;
+    padding: 5px 10px;
+}

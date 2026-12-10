@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Khonshu
+GenericName=Workstation Dashboard
+Comment=Local dashboard and voice assistant for the workstation suite
+Exec=ws dashboard
+Icon=org.chiragk.Khonshu
+Terminal=false
+Categories=System;Monitor;Utility;
+Keywords=khonshu;dashboard;guardian;network;journal;security;voice;
+StartupNotify=true
+StartupWMClass=org.chiragk.Khonshu

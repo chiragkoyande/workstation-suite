@@ -1,0 +1,8 @@
+{
+  "uuid": "khonshu@chiragk",
+  "name": "Khonshu",
+  "description": "Khonshu: always-listening local voice assistant. Shows microphone state, speech level and every workstation tool in the top bar. All audio and inference stay on this machine.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://localhost/workstation-suite",
+  "version": 1
+}
