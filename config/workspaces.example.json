@@ -1,0 +1,20 @@
+{
+  "names": {
+    "1": "Comms",
+    "2": "Code",
+    "3": "Web",
+    "4": "Security",
+    "5": "Media",
+    "6": "Scratch"
+  },
+  "rules": [
+    {"class": "slack|discord|telegram|signal|thunderbird", "title": "", "workspace": 1},
+    {"class": "code|zed|cursor|jetbrains|idea|pycharm|webstorm", "title": "", "workspace": 2},
+    {"class": "firefox|chromium|chrome|epiphany", "title": "github|gitlab|stackoverflow|localhost", "workspace": 2},
+    {"class": "firefox|chromium|chrome|epiphany", "title": "", "workspace": 3},
+    {"class": "wireshark|virt-manager|burpsuite|nmap", "title": "", "workspace": 4},
+    {"class": "spotify|vlc|mpv|totem|rhythmbox", "title": "", "workspace": 5},
+    {"class": "org\\.gnome\\.terminal|org\\.gnome\\.ptyxis|ptyxis|kgx|console|kitty|alacritty|foot|wezterm", "title": "", "workspace": 6}
+  ],
+  "show_panel_label": true
+}
