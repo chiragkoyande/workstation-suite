@@ -1,0 +1,7 @@
+{
+  "uuid": "context-workspaces@chiragk",
+  "name": "Context Workspaces",
+  "description": "Named desktops with automatic window routing, driven by workstation-suite workspaces.json.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "version": 1
+}

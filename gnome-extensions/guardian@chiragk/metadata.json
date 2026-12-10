@@ -1,0 +1,7 @@
+{
+  "uuid": "guardian@chiragk",
+  "name": "Workstation Guardian",
+  "description": "Top-bar SOC status for workstation-suite: posture score, change events, report and panic actions.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "version": 1
+}
