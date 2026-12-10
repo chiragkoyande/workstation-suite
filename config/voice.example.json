@@ -1,0 +1,7 @@
+{
+  "duration": 6,
+  "model": "mistral",
+  "stt_command": "",
+  "whisper_model": "",
+  "speak_replies": true
+}
