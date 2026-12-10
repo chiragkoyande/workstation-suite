@@ -1,0 +1,18 @@
+[Unit]
+Description=Khonshu always-listening local voice assistant
+Documentation=file://%h/Projects/workstation-suite/MANUAL.md
+After=graphical-session.target pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ws khonshu daemon
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=10
+# The daemon reads the graphical session for GUI actions and TTS.
+Environment=PYTHONUNBUFFERED=1
+Environment="PATH=%h/.local/bin:%h/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin"
+
+[Install]
+WantedBy=default.target

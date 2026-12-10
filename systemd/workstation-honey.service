@@ -1,0 +1,17 @@
+[Unit]
+Description=Workstation Suite Honeytoken Tripwire
+Documentation=file://%h/Projects/workstation-suite/README.md
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ws honey daemon
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+Nice=10
+
+[Install]
+WantedBy=default.target
