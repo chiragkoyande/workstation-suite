@@ -955,9 +955,27 @@ def _open_app(target: str, cwd: str | None = None) -> tuple[bool, str]:
             open_dir = resolved
 
     low = t.lower()
+    web_apps = {
+        "youtube": "https://www.youtube.com",
+        "github": "https://github.com",
+        "gmail": "https://mail.google.com",
+        "google": "https://www.google.com",
+        "chatgpt": "https://chatgpt.com",
+        "claude": "https://claude.ai",
+        "calendar": "https://calendar.google.com",
+        "drive": "https://drive.google.com",
+    }
+    if low in web_apps:
+        if _spawn(["xdg-open", web_apps[low]]):
+            return True, f"Opening {t}."
+        return False, f"I could not open {t}."
     if low in ("terminal", "shell", "console", "command line", "ptyxis"):
         rc = open_terminal(str(open_dir or ""), cwd=cwd)
         return rc == 0, (f"Opening a terminal in {open_dir}." if open_dir else "Opening a terminal.")
+    if re.match(r"^(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/.*)?$", low):
+        if _spawn(["xdg-open", f"http://{t}"]):
+            return True, f"Opening {t}."
+        return False, f"Could not open {t}."
     if low.startswith(("http://", "https://")):
         if _spawn(["xdg-open", t]):
             return True, "Opening the link."
@@ -972,10 +990,18 @@ def _open_app(target: str, cwd: str | None = None) -> tuple[bool, str]:
             if _spawn(cmd):
                 return True, (f"Opening {name} in {open_dir.name}." if open_dir else f"Opening {name}.")
     if which("gtk-launch") and re.match(r"^[A-Za-z0-9_.-]+$", t):
-        if _spawn(["gtk-launch", t]):
-            return True, f"Opening {t}."
-    if which("xdg-open"):
-        if _spawn(["xdg-open", t]):
+        # Only launch if a matching .desktop entry actually exists
+        desk_dirs = [
+            HOME / ".local/share/applications",
+            Path("/usr/share/applications"),
+            Path("/var/lib/flatpak/exports/share/applications"),
+            HOME / ".local/share/flatpak/exports/share/applications",
+        ]
+        if any((d / f"{t}.desktop").exists() for d in desk_dirs):
+            if _spawn(["gtk-launch", t]):
+                return True, f"Opening {t}."
+    if which("xdg-open") and ("://" in t or Path(os.path.expanduser(t)).exists()):
+        if _spawn(["xdg-open", os.path.expanduser(t)]):
             return True, f"Opening {t}."
     return False, f"I could not find an application called “{t}”."
 
