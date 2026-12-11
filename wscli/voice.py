@@ -19,7 +19,7 @@ import wave
 from collections import deque
 from pathlib import Path
 
-from . import ai, journal, timemachine, tts
+from . import ai, audio_ipc, journal, timemachine, tts
 from .util import (
     CONF, DATA, HOME, STATE, clock, confirm, ensure_dirs, load_json, notify,
     run, save_json, temp_file, which,
@@ -27,11 +27,17 @@ from .util import (
 
 CONFIG_PATH = CONF / "voice.json"
 WHISPER_SERVER_INFO = STATE / "whisper-server.json"
+AUDIO_VENV_PYTHON = DATA / "audio-venv" / "bin" / "python"
+AUDIO_SOCK = STATE / "khonshu-audio.sock"
+AUDIO_WORKER_INFO = STATE / "audio-worker.json"
 DEFAULT = {
     "duration": 6,
-    "model": "mistral",
+    "model": "qwen3:4b-instruct-2507-q4_K_M",
     "stt_command": "",
     "whisper_model": "",
+    "stt_model": "small.en",
+    "stt_device": "auto",
+    "use_audio_worker": True,
     "speak_replies": True,
     "tts_voice": "en_IN-spicor-medium",
     "tts_rate": 1.0,
@@ -41,6 +47,8 @@ NO_UI = False
 
 _SERVER_PROC: subprocess.Popen | None = None
 _SERVER_META: dict = {}
+_AUDIO_PROC: subprocess.Popen | None = None
+_AUDIO_META: dict = {}
 
 _HALLUCINATIONS = {
     "you", "you.", "thank you", "thank you.", "thanks for watching",
@@ -143,10 +151,28 @@ def _find_model() -> Path | None:
     return found[0]
 
 
+def audio_worker_available() -> bool:
+    """True when the isolated audio ML virtualenv is installed."""
+    return AUDIO_VENV_PYTHON.exists()
+
+
+def _use_audio_worker(cfg: dict | None = None) -> bool:
+    cfg = cfg or config()
+    if cfg.get("stt_command") or cfg.get("whisper_model"):
+        return False
+    return bool(cfg.get("use_audio_worker", True)) and audio_worker_available()
+
+
 def stt_backend() -> dict:
     cfg = config()
     if cfg.get("stt_command"):
         return {"kind": "custom", "command": cfg["stt_command"], "model": None}
+    if _use_audio_worker(cfg):
+        return {
+            "kind": "faster-whisper",
+            "command": str(AUDIO_VENV_PYTHON),
+            "model": str(cfg.get("stt_model") or "large-v3-turbo"),
+        }
     for name in ("whisper-cli", "whisper-cpp"):
         resolved = which(name)
         if resolved:
@@ -208,7 +234,140 @@ def _pick_free_port(preferred: int = 18787) -> int:
     return preferred
 
 
+def audio_worker_alive(timeout: float = 0.5) -> bool:
+    if not AUDIO_SOCK.exists():
+        return False
+    try:
+        resp, _ = audio_ipc.rpc(str(AUDIO_SOCK), {"cmd": "ping"}, timeout=timeout)
+        return bool(resp.get("ok"))
+    except (OSError, ValueError, EOFError):
+        return False
+
+
+def _audio_worker_env() -> dict:
+    env = os.environ.copy()
+    venv_root = AUDIO_VENV_PYTHON.parent.parent
+    lib_dirs: list[str] = []
+    for base in venv_root.glob("lib/python*/site-packages/nvidia/*/lib"):
+        if base.is_dir():
+            lib_dirs.append(str(base))
+    ct2_libs = next(venv_root.glob("lib/python*/site-packages/ctranslate2.libs"), None)
+    if ct2_libs and ct2_libs.is_dir():
+        lib_dirs.append(str(ct2_libs))
+    for sys_cuda in (
+        Path("/usr/local/lib/ollama/cuda_v12"),
+        Path("/usr/local/lib/ollama/mlx_cuda_v13"),
+    ):
+        if sys_cuda.is_dir():
+            lib_dirs.append(str(sys_cuda))
+    if lib_dirs:
+        old = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = ":".join(lib_dirs + ([old] if old else []))
+    env.setdefault("HF_HUB_DISABLE_XET", "1")
+    return env
+
+
+def start_audio_worker(model: str = "", device: str = "", wake_model: str = "",
+                       timeout: float = 120.0) -> bool:
+    """Ensure the isolated faster-whisper + Silero VAD + openWakeWord server is running."""
+    global _AUDIO_PROC, _AUDIO_META
+    if not audio_worker_available():
+        return False
+    cfg = config()
+    chosen_model = model or str(cfg.get("stt_model") or "large-v3-turbo")
+    chosen_device = device or str(cfg.get("stt_device") or "auto")
+    if audio_worker_alive(0.4):
+        meta = load_json(AUDIO_WORKER_INFO, {}) or {}
+        if meta.get("model") == chosen_model and meta.get("wake_model", "") == wake_model:
+            _AUDIO_META = meta
+            return True
+    stop_audio_worker()
+    ensure_dirs()
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    cmd = [
+        str(AUDIO_VENV_PYTHON), "-m", "wscli.audio_worker",
+        "--sock", str(AUDIO_SOCK),
+        "--model", chosen_model,
+        "--device", chosen_device,
+    ]
+    if wake_model:
+        cmd += ["--wake-model", wake_model]
+    env = _audio_worker_env()
+    old_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}:{old_pp}" if old_pp else repo_root
+    logpath = STATE / "audio-worker.log"
+    with open(logpath, "ab") as logf:
+        _AUDIO_PROC = subprocess.Popen(
+            cmd, cwd=repo_root, env=env, stdin=subprocess.DEVNULL,
+            stdout=logf, stderr=logf, start_new_session=True,
+        )
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _AUDIO_PROC.poll() is not None:
+            _AUDIO_PROC = None
+            return False
+        if audio_worker_alive(0.5):
+            resp, _ = audio_ipc.rpc(str(AUDIO_SOCK), {"cmd": "ping"}, timeout=1.0)
+            _AUDIO_META = {
+                "url": f"unix://{AUDIO_SOCK}",
+                "pid": _AUDIO_PROC.pid,
+                "model": chosen_model,
+                "device": resp.get("device", chosen_device),
+                "wake_model": wake_model,
+                "wake_active": bool(resp.get("wake")),
+            }
+            save_json(AUDIO_WORKER_INFO, _AUDIO_META)
+            save_json(WHISPER_SERVER_INFO, _AUDIO_META)
+            return True
+        time.sleep(0.25)
+    stop_audio_worker()
+    return False
+
+
+def stop_audio_worker() -> None:
+    global _AUDIO_PROC, _AUDIO_META
+    if audio_worker_alive(0.3):
+        try:
+            audio_ipc.rpc(str(AUDIO_SOCK), {"cmd": "shutdown"}, timeout=1.5)
+        except (OSError, ValueError, EOFError):
+            pass
+    if _AUDIO_PROC and _AUDIO_PROC.poll() is None:
+        try:
+            _AUDIO_PROC.terminate()
+            _AUDIO_PROC.wait(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                _AUDIO_PROC.kill()
+            except OSError:
+                pass
+    _AUDIO_PROC = None
+    _AUDIO_META = {}
+    for p in (AUDIO_SOCK, AUDIO_WORKER_INFO):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def _transcribe_via_audio_worker(path: Path, prompt: str = "") -> str | None:
+    if not start_audio_worker():
+        return None
+    try:
+        resp, _ = audio_ipc.rpc(
+            str(AUDIO_SOCK),
+            {"cmd": "transcribe_wav", "path": str(path), "prompt": prompt, "language": "en"},
+            timeout=120.0,
+        )
+        if resp.get("ok"):
+            return clean_transcript(str(resp.get("text") or ""))
+    except (OSError, ValueError, EOFError):
+        pass
+    return None
+
+
 def _server_alive(url: str, timeout: float = 0.8) -> bool:
+    if (url or "").startswith("unix://"):
+        return audio_worker_alive(timeout)
     try:
         with urllib.request.urlopen(url + "/", timeout=timeout) as resp:
             return resp.status == 200
@@ -495,6 +654,20 @@ def transcribe(path: Path, prompt: str = "") -> str:
             raise RuntimeError(f"stt_command failed: {result.stderr.strip()[:300]}")
         return clean_transcript(result.stdout)
     prompt_text = prompt or build_whisper_prompt()
+    if kind == "faster-whisper":
+        aw_text = _transcribe_via_audio_worker(path, prompt_text)
+        if aw_text is not None:
+            return aw_text
+        # Fall back to whisper-server / whisper-cli if audio_worker fails.
+        for name in ("whisper-cli", "whisper-cpp"):
+            resolved = which(name)
+            model = _find_model()
+            if resolved and model:
+                backend = {"kind": "whisper.cpp", "command": resolved, "model": model}
+                kind = "whisper.cpp"
+                break
+        else:
+            raise RuntimeError("faster-whisper worker failed and no whisper.cpp fallback found")
     if kind == "whisper.cpp":
         srv_text = _transcribe_via_server(path, Path(backend["model"]), prompt_text)
         if srv_text is not None:
