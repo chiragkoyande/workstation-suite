@@ -365,7 +365,7 @@ def _clean_dir_phrase(target: str) -> str:
     raw = re.sub(r"^(?:to|into|inside|in|at|for)\s+", "", raw, flags=re.I).strip()
     raw = re.sub(r"^(?:the|my|a|an)\s+", "", raw, flags=re.I).strip()
     raw = re.sub(
-        r"\s+(?:project|folder|directory|dir|repo|repository|workspace)$",
+        r"\s+(?:project|folder|directory|directery|dirctery|dir|repo|repository|workspace)$",
         "", raw, flags=re.I,
     ).strip()
     return raw.strip("\"'.,!? ")
@@ -396,10 +396,13 @@ def _score_dir_name(name: str, query: str) -> float:
     return 0.0
 
 
-def _resolve_dir(target: str, cwd: str | None = None) -> Path | None:
+def _resolve_dir(target: str, cwd: str | None = None, *,
+                 allow_empty_cwd: bool = True, min_fuzzy: float = 0.72) -> Path | None:
     base_cwd = cwd or _ACTIVE_CWD
     raw = _clean_dir_phrase(target)
     if not raw or raw.lower() in ("terminal", "shell", "here", "this", "current"):
+        if not allow_empty_cwd and raw.lower() not in ("here", "this", "current"):
+            return None
         base = Path(base_cwd).expanduser() if base_cwd else HOME
         return base.resolve() if base.exists() else HOME
 
@@ -444,6 +447,16 @@ def _resolve_dir(target: str, cwd: str | None = None) -> Path | None:
                 return candidate.resolve()
         except OSError:
             pass
+    if "/" in raw:
+        parts = [p.strip() for p in raw.split("/") if p.strip()]
+        if len(parts) >= 2:
+            cur_dir = _resolve_dir(parts[0], cwd, allow_empty_cwd=False, min_fuzzy=0.84)
+            for part in parts[1:]:
+                if not cur_dir or not cur_dir.is_dir():
+                    return None
+                cur_dir = _resolve_dir(part, str(cur_dir), allow_empty_cwd=False, min_fuzzy=0.84)
+            return cur_dir
+        return None
 
     roots: list[tuple[Path, float]] = []
     if base_cwd:
@@ -469,7 +482,7 @@ def _resolve_dir(target: str, cwd: str | None = None) -> Path | None:
                 continue
             seen.add(path)
             score = _score_dir_name(name, raw)
-            if score > 0:
+            if score >= min_fuzzy:
                 scored.append((score + bonus, path))
             if depth == 1 and parent in (HOME / "Projects", Path(base_cwd or "")):
                 scan_dir(path, bonus - 0.04, 2)
@@ -485,7 +498,7 @@ def _resolve_dir(target: str, cwd: str | None = None) -> Path | None:
             if p.is_dir() and p not in seen:
                 seen.add(p)
                 sc = _score_dir_name(p.name, raw)
-                if sc > 0:
+                if sc >= min_fuzzy:
                     scored.append((sc + 0.03, p))
     except Exception:
         pass
