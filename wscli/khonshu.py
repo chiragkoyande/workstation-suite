@@ -530,23 +530,110 @@ def _target_from_command(command: str) -> str:
     return ""
 
 
-def _terminal_command(path: Path) -> list[str] | None:
+_CLI_ALIASES = {
+    "antigravity": "agy",
+    "antigravity cli": "agy",
+    "a g y": "agy",
+    "a.g.y": "agy",
+    "a.g.y.": "agy",
+    "agy": "agy",
+    "claude": "claude",
+    "claude code": "claude",
+    "codex": "codex",
+    "opencode": "opencode",
+    "htop": "htop",
+    "btop": "btop",
+    "nvim": "nvim",
+    "neovim": "nvim",
+    "vim": "vim",
+    "lazygit": "lazygit",
+}
+
+
+def _resolve_cli_command(text: str) -> str | None:
+    """Resolve a spoken CLI name or alias to an executable on PATH."""
+    clean = re.sub(r"^(?:the|a|an)\s+", "", (text or "").strip().lower()).strip(" .!?\"'")
+    if not clean:
+        return None
+    if clean in _CLI_ALIASES and which(_CLI_ALIASES[clean]):
+        return _CLI_ALIASES[clean]
+    stripped = re.sub(r"\s+cli$", "", clean).strip()
+    if stripped in _CLI_ALIASES and which(_CLI_ALIASES[stripped]):
+        return _CLI_ALIASES[stripped]
+    head = clean.split()[0]
+    if len(clean.split()) == 1 and re.match(r"^[a-zA-Z0-9._+-]+$", head) and which(head):
+        return head
+    return None
+
+
+def _strip_terminal_wrapper(command: str) -> str:
+    """Remove accidental `cd ... && ` or terminal launcher wrappers around a command."""
+    cmd = voice._clean_command(command or "")
+    cmd = re.sub(r"^\s*cd\s+(?:['\"][^'\"]+['\"]|\S+)\s*&&\s*", "", cmd)
+    cmd = re.sub(r"^\s*(?:ptyxis|kgx|gnome-terminal|konsole|kitty|alacritty)\b.*?--\s*", "", cmd)
+    cmd = re.sub(r"\bnpm\s+rundev\b", "npm run dev", cmd, flags=re.I)
+    return cmd.strip()
+
+
+_UNSAFE_STARTUP_CMDS = {
+    "sudo", "su", "doas", "pkexec", "rm", "mv", "cp", "dd", "mkfs", "shred",
+    "shutdown", "reboot", "poweroff", "chmod", "chown", "kill", "pkill",
+    "killall", "dnf", "systemctl", "bash", "sh", "zsh",
+}
+
+
+def _safe_terminal_startup(command: str) -> bool:
+    """True when a command meant to run inside a terminal is safe without extra prompt."""
+    cmd = _strip_terminal_wrapper(command)
+    if not cmd or timemachine.is_risky(cmd):
+        return False
+    if _read_only(cmd):
+        return True
+    padded = f" {cmd} "
+    if any(tok in padded for tok in BLOCKED_TOKENS):
+        return False
+    try:
+        import shlex
+        parts = shlex.split(cmd)
+    except ValueError:
+        return False
+    if not parts:
+        return False
+    head = Path(parts[0]).name
+    if head in _UNSAFE_STARTUP_CMDS:
+        return False
+    return bool(which(parts[0]))
+
+
+TMUX_SESSION = "khonshu"
+
+
+def _terminal_command(path: Path, run_cmd: str = "") -> list[str] | None:
+    shell_args = ["zsh", "-ic", f"{run_cmd}; exec zsh"] if run_cmd else []
     if which("ptyxis"):
-        return ["ptyxis", "--new-window", "--working-directory", str(path)]
+        base = ["ptyxis", "--new-window", "-d", str(path)]
+        return [*base, "--", *shell_args] if shell_args else base
     if which("kgx"):
-        return ["kgx", "--working-directory", str(path)]
+        base = ["kgx", "--working-directory", str(path)]
+        return [*base, "-e", *shell_args] if shell_args else base
     if which("gnome-terminal"):
-        return ["gnome-terminal", f"--working-directory={path}"]
+        base = ["gnome-terminal", f"--working-directory={path}"]
+        return [*base, "--", *shell_args] if shell_args else base
     if which("konsole"):
-        return ["konsole", "--workdir", str(path)]
+        base = ["konsole", "--workdir", str(path)]
+        return [*base, "-e", *shell_args] if shell_args else base
     if which("kitty"):
-        return ["kitty", "--directory", str(path)]
+        base = ["kitty", "--directory", str(path)]
+        return [*base, *shell_args] if shell_args else base
     if which("alacritty"):
-        return ["alacritty", "--working-directory", str(path)]
+        base = ["alacritty", "--working-directory", str(path)]
+        return [*base, "-e", *shell_args] if shell_args else base
     if which("foot"):
-        return ["foot", "--working-directory", str(path)]
+        base = ["foot", "--working-directory", str(path)]
+        return [*base, *shell_args] if shell_args else base
     if which("wezterm"):
-        return ["wezterm", "start", "--cwd", str(path)]
+        base = ["wezterm", "start", "--cwd", str(path)]
+        return [*base, "--", *shell_args] if shell_args else base
     if which("xterm"):
         return ["xterm", "-cd", str(path)]
     return None
