@@ -608,6 +608,113 @@ def _safe_terminal_startup(command: str) -> bool:
 TMUX_SESSION = "khonshu"
 
 
+TMUX_SESSION = "khonshu"
+
+
+def _tmux(*args: str, timeout: float = 4.0):
+    return run(["tmux", *args], timeout=timeout)
+
+
+def _tmux_has_session() -> bool:
+    return bool(which("tmux")) and _tmux("has-session", "-t", TMUX_SESSION).returncode == 0
+
+
+def _tmux_attached() -> bool:
+    if not _tmux_has_session():
+        return False
+    res = _tmux("list-clients", "-t", TMUX_SESSION)
+    return res.returncode == 0 and bool((res.stdout or "").strip())
+
+
+def _tmux_pane_cwd() -> str:
+    if not _tmux_has_session():
+        return ""
+    res = _tmux("display-message", "-p", "-t", TMUX_SESSION, "#{pane_current_path}")
+    return (res.stdout or "").strip() if res.returncode == 0 else ""
+
+
+def _wait_tmux_ready(timeout: float = 2.5) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _tmux_has_session():
+            res = _tmux("display-message", "-p", "-t", TMUX_SESSION, "#{pane_current_command}")
+            if res.returncode == 0 and (res.stdout or "").strip():
+                return True
+        time.sleep(0.12)
+    return False
+
+
+def _send_tmux_command(cmd: str, *, press_enter: bool = True, raw_key: str = "") -> bool:
+    if not _tmux_has_session():
+        return False
+    if raw_key:
+        return _tmux("send-keys", "-t", TMUX_SESSION, raw_key).returncode == 0
+    res = _tmux("send-keys", "-t", TMUX_SESSION, "-l", "--", cmd)
+    if res.returncode != 0:
+        return False
+    if press_enter:
+        return _tmux("send-keys", "-t", TMUX_SESSION, "Enter").returncode == 0
+    return True
+
+
+def _open_live_terminal(path: Path, run_cmd: str = "", new_window: bool = False) -> bool:
+    """Open or reuse a live tmux-backed terminal window so Khonshu can type & read."""
+    if not which("tmux"):
+        cmd_line = _terminal_command(path, run_cmd=run_cmd)
+        return bool(cmd_line and _spawn(cmd_line))
+
+    if not _tmux_has_session():
+        term_cmd = _terminal_command(path)
+        if not term_cmd:
+            return False
+        # Replace bare terminal invocation with one attached to our controlled tmux session.
+        base = term_cmd[:3] if term_cmd[0] == "ptyxis" else [term_cmd[0]]
+        if term_cmd[0] == "ptyxis":
+            launch = ["ptyxis", "--new-window", "-d", str(path), "--",
+                      "tmux", "new-session", "-s", TMUX_SESSION, "-c", str(path)]
+        else:
+            launch = [*term_cmd, "--", "tmux", "new-session", "-s", TMUX_SESSION, "-c", str(path)]
+        if not _spawn(launch):
+            return False
+        if _wait_tmux_ready(2.8) and run_cmd:
+            time.sleep(0.35)
+            _send_tmux_command(run_cmd, press_enter=True)
+        return True
+
+    if _tmux_attached():
+        cur_cwd = _tmux_pane_cwd()
+        if new_window or (cur_cwd and Path(cur_cwd).resolve() != path.resolve()):
+            _tmux("new-window", "-t", TMUX_SESSION, "-c", str(path))
+            time.sleep(0.3)
+        if run_cmd:
+            return _send_tmux_command(run_cmd, press_enter=True)
+        return True
+
+    # Session exists without a visible window: open a fresh window and re-attach ptyxis.
+    _tmux("new-window", "-t", TMUX_SESSION, "-c", str(path))
+    if which("ptyxis"):
+        launch = ["ptyxis", "--new-window", "-d", str(path), "--",
+                  "tmux", "attach-session", "-t", TMUX_SESSION]
+    else:
+        term_cmd = _terminal_command(path)
+        if not term_cmd:
+            return False
+        launch = [*term_cmd, "--", "tmux", "attach-session", "-t", TMUX_SESSION]
+    if not _spawn(launch):
+        return False
+    if run_cmd:
+        time.sleep(0.45)
+        _send_tmux_command(run_cmd, press_enter=True)
+    return True
+
+
+def _read_terminal(lines: int = 50) -> str:
+    if not _tmux_has_session():
+        return ""
+    res = _tmux("capture-pane", "-p", "-t", TMUX_SESSION, "-S", f"-{max(10, lines)}")
+    return (res.stdout or "").strip() if res.returncode == 0 else ""
+
+
 def _terminal_command(path: Path, run_cmd: str = "") -> list[str] | None:
     shell_args = ["zsh", "-ic", f"{run_cmd}; exec zsh"] if run_cmd else []
     if which("ptyxis"):
