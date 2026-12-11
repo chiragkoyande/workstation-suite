@@ -109,6 +109,87 @@ class _VadEngine:
         return max_prob, wake_name, wake_score
 
 
+class _SttEngine:
+    """Lazy-loaded faster-whisper engine with automatic CUDA -> CPU fallback."""
+
+    def __init__(self, model_name: str, device: str = "auto"):
+        self.model_name = model_name
+        self.requested_device = device
+        self.active_device = "loading"
+        self.error = ""
+        self._model = None
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        threading.Thread(target=self._load, daemon=True).start()
+
+    def _load(self) -> None:
+        import ctranslate2
+        from faster_whisper import WhisperModel
+
+        candidates: list[tuple[str, str]] = []
+        if self.requested_device in ("auto", "cuda"):
+            try:
+                if ctranslate2.get_cuda_device_count() > 0:
+                    candidates.append(("cuda", "int8"))
+            except Exception:
+                pass
+        candidates.append(("cpu", "int8"))
+
+        for dev, ctype in candidates:
+            try:
+                kwargs: dict = {"device": dev, "compute_type": ctype}
+                if dev == "cpu":
+                    kwargs["cpu_threads"] = max(2, min(8, os.cpu_count() or 4))
+                model = WhisperModel(self.model_name, **kwargs)
+                # Run a tiny dummy inference on CUDA to confirm cuBLAS/cuDNN libraries load.
+                if dev == "cuda":
+                    silent = np.zeros(8000, dtype=np.float32)
+                    list(model.transcribe(silent, language="en", beam_size=1)[0])
+                self._model = model
+                self.active_device = dev
+                self.error = ""
+                print(f"audio_worker: loaded faster-whisper '{self.model_name}' on {dev} ({ctype})",
+                      flush=True)
+                self._ready.set()
+                return
+            except Exception as exc:
+                self.error = f"{dev}: {exc}"
+                print(f"audio_worker: failed loading '{self.model_name}' on {dev}: {exc}",
+                      file=sys.stderr, flush=True)
+        self.active_device = "error"
+        self._ready.set()
+
+    def _read_wav_f32(self, wav_path: str) -> np.ndarray | str:
+        """Fast stdlib WAV decode for 16kHz mono PCM (bypasses PyAV version quirks)."""
+        try:
+            with wave.open(wav_path, "rb") as wf:
+                if wf.getframerate() == 16000 and wf.getnchannels() == 1 and wf.getsampwidth() == 2:
+                    raw = wf.readframes(wf.getnframes())
+                    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        except Exception:
+            pass
+        return wav_path
+
+    def transcribe(self, wav_path: str, prompt: str = "", language: str = "en") -> tuple[bool, str, str]:
+        if not self._ready.is_set() and self._model is None:
+            return False, "", "model still loading"
+        if self._model is None:
+            return False, "", self.error or "model unavailable"
+        audio_input = self._read_wav_f32(wav_path)
+        with self._lock:
+            segments, _info = self._model.transcribe(
+                audio_input,
+                language=language or "en",
+                beam_size=2,
+                best_of=2,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                initial_prompt=prompt or None,
+            )
+            text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+            return True, text, ""
+
+
 def serve(sock_path: Path, model_name: str, device: str, wake_model: str) -> int:
     sock_path.parent.mkdir(parents=True, exist_ok=True)
     if sock_path.exists():
@@ -118,6 +199,8 @@ def serve(sock_path: Path, model_name: str, device: str, wake_model: str) -> int
             pass
 
     vad_engine = _VadEngine(wake_model=wake_model)
+    stt_engine = _SttEngine(model_name=model_name, device=device)
+
     stop_event = threading.Event()
 
     def _handle_signal(_sig, _frame):
@@ -145,8 +228,8 @@ def serve(sock_path: Path, model_name: str, device: str, wake_model: str) -> int
                     if cmd == "ping":
                         audio_ipc.send_msg(conn, {
                             "ok": True,
-                            "device": "vad-only",
-                            "stt_ready": False,
+                            "device": stt_engine.active_device,
+                            "stt_ready": stt_engine._model is not None,
                             "stt_model": model_name,
                             "vad": True,
                             "wake": bool(vad_engine.wake_models),
@@ -163,6 +246,19 @@ def serve(sock_path: Path, model_name: str, device: str, wake_model: str) -> int
                     elif cmd == "reset_vad":
                         vad_engine.reset()
                         audio_ipc.send_msg(conn, {"ok": True})
+                    elif cmd == "transcribe_wav":
+                        t0 = time.time()
+                        ok, text, err = stt_engine.transcribe(
+                            str(hdr.get("path") or ""),
+                            prompt=str(hdr.get("prompt") or ""),
+                            language=str(hdr.get("language") or "en"),
+                        )
+                        audio_ipc.send_msg(conn, {
+                            "ok": ok,
+                            "text": text,
+                            "error": err,
+                            "elapsed_ms": int((time.time() - t0) * 1000),
+                        })
                     elif cmd == "shutdown":
                         audio_ipc.send_msg(conn, {"ok": True})
                         stop_event.set()
@@ -170,6 +266,7 @@ def serve(sock_path: Path, model_name: str, device: str, wake_model: str) -> int
                     else:
                         audio_ipc.send_msg(conn, {"ok": False, "error": f"unknown cmd: {cmd}"})
                 except Exception as exc:
+                    print(f"audio_worker: cmd '{cmd}' failed: {exc}", file=sys.stderr, flush=True)
                     try:
                         audio_ipc.send_msg(conn, {"ok": False, "error": str(exc)})
                     except OSError:
