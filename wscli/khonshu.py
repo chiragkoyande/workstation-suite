@@ -15,6 +15,7 @@ import math
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -25,7 +26,7 @@ from collections import deque
 from pathlib import Path
 
 from . import (
-    ai, dashboard, db, guardian, heal, honey, journal, netrec, shot,
+    ai, audio_ipc, dashboard, db, guardian, heal, honey, journal, netrec, shot,
     timemachine, tts, voice, workspaces,
 )
 from .util import (
@@ -47,8 +48,8 @@ BUILTIN_WAKE_WORDS = [
     "conshu", "khonshuu", "khonsoo", "qonshu",
 ]
 RATE = 16000
-FRAME_BYTES = 1600  # 50 ms, mono s16le
-FRAME_SECONDS = 0.05
+FRAME_BYTES = 1024  # 32 ms (512 samples @ 16kHz), native Silero VAD window
+FRAME_SECONDS = 0.032
 
 DEFAULT = {
     "enabled": True,
@@ -2348,130 +2349,244 @@ def _compute_threshold(noise: float, sens_key: str, min_thresh: float,
     return max(min_thresh, min(14000.0, max(noise * hi_mult, noise + hi_add)))
 
 
+class _VadSession:
+    """Unified Silero+openWakeWord neural VAD with seamless RMS energy fallback."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.sock: socket.socket | None = None
+        self.wake_active = False
+        self.need_reset = False
+        self._last_probe = 0.0
+        self.calibration: list[float] = []
+        self.noise = 60.0
+        self.threshold = float(cfg.get("vad_threshold") or 0) or 145.0
+        self._sync_cfg(cfg)
+
+    def _sync_cfg(self, cfg: dict) -> None:
+        self.cfg = cfg
+        self.sens_key = str(cfg.get("sensitivity") or "balanced").lower()
+        self.start_mult, self.keep_mult, self.min_thresh = SENSITIVITY_MULT.get(
+            self.sens_key, SENSITIVITY_MULT["balanced"])
+        self.fixed_threshold = float(cfg.get("vad_threshold") or 0)
+        if self.fixed_threshold:
+            self.threshold = self.fixed_threshold
+        base_prob = float(cfg.get("vad_prob_threshold", 0.48))
+        prob_adj = {"high": -0.10, "balanced": 0.0, "noisy": 0.14}.get(self.sens_key, 0.0)
+        self.prob_start = max(0.25, min(0.85, base_prob + prob_adj))
+        self.prob_keep = max(0.18, self.prob_start * 0.68)
+
+    def _ensure_socket(self) -> bool:
+        if not self.cfg.get("use_audio_worker", True) or not voice.audio_worker_available():
+            return False
+        if self.sock is not None:
+            return True
+        now = time.time()
+        if now - self._last_probe < 1.5:
+            return False
+        self._last_probe = now
+        if not voice.AUDIO_SOCK.exists():
+            return False
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(0.8)
+            sock.connect(str(voice.AUDIO_SOCK))
+            audio_ipc.send_msg(sock, {"cmd": "ping"})
+            resp, _ = audio_ipc.recv_msg(sock)
+            if resp.get("ok"):
+                self.sock = sock
+                self.wake_active = bool(resp.get("wake"))
+                return True
+            sock.close()
+        except (OSError, ValueError, EOFError):
+            pass
+        return False
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def reset(self) -> None:
+        self.need_reset = True
+
+    def step(self, chunk: bytes, rms: float) -> tuple[bool, bool, bool, bool]:
+        """Return (ready, speech_start, speech_keep, wake_hit)."""
+        # Maintain noise estimate for UI level meter and RMS fallback.
+        if not self.fixed_threshold and len(self.calibration) < 25:
+            if rms > 0.5 or len(self.calibration) > 0:
+                self.calibration.append(rms)
+            if len(self.calibration) == 25:
+                ordered = sorted(self.calibration)
+                self.noise = max(20.0, ordered[max(0, len(ordered) // 3)])
+                self.threshold = _compute_threshold(
+                    self.noise, self.sens_key, self.min_thresh, self.start_mult)
+                _set_status("listening", threshold=int(self.threshold))
+
+        if self._ensure_socket() and self.sock is not None:
+            try:
+                audio_ipc.send_msg(
+                    self.sock,
+                    {"cmd": "vad_chunk", "reset": self.need_reset},
+                    chunk,
+                )
+                self.need_reset = False
+                resp, _ = audio_ipc.recv_msg(self.sock)
+                prob = float(resp.get("prob") or 0.0)
+                wake_hit = bool(resp.get("wake"))
+                if not self.fixed_threshold and prob < 0.2 and rms > 0.5:
+                    self.noise = self.noise * 0.992 + min(rms, self.noise * 2.2) * 0.008
+                return True, (prob >= self.prob_start or wake_hit), (prob >= self.prob_keep), wake_hit
+            except (OSError, ValueError, EOFError):
+                self.close()
+
+        if not self.fixed_threshold and len(self.calibration) < 25:
+            return False, False, False, False
+        start = rms > self.threshold
+        keep_thresh = max(self.noise * 1.25, self.threshold * self.keep_mult) if self.noise > 400.0 else (self.threshold * self.keep_mult)
+        keep = rms > keep_thresh
+        if not start and not self.fixed_threshold and rms > 0.5:
+            self.noise = self.noise * 0.992 + min(rms, self.noise * 2.2) * 0.008
+            self.threshold = _compute_threshold(
+                self.noise, self.sens_key, self.min_thresh, self.start_mult)
+        return True, start, keep, False
+
+
 def _listen_for_utterance(proc: subprocess.Popen, cfg: dict,
                           source_setting: str,
                           target_node: str | None = None) -> tuple[Path | None, bool, bool]:
     """Read continuously until one utterance completes.
 
-    Returns (wav_path, stream_broken, ptt_triggered).
+    Returns (wav_path, stream_broken, wake_or_ptt_triggered).
     """
     global _PAUSED_UNTIL
-    pre: deque[bytes] = deque(maxlen=10)  # 500 ms pre-roll
+    pre: deque[bytes] = deque(maxlen=16)  # ~512 ms pre-roll
     frames: list[bytes] = []
-    calibration: list[float] = []
-    noise = 60.0
-    sens_key = str(cfg.get("sensitivity") or "balanced").lower()
-    start_mult, keep_mult, min_thresh = SENSITIVITY_MULT.get(
-        sens_key, SENSITIVITY_MULT["balanced"])
-    fixed_threshold = float(cfg.get("vad_threshold") or 0)
-    threshold = fixed_threshold or min_thresh
     above = 0
     in_speech = False
     silence_frames = 0
     voiced_frames = 0
-    silence_limit = max(1, int(float(cfg.get("silence_ms", 850)) / 1000 / FRAME_SECONDS))
-    min_voiced = max(1, int(float(cfg.get("min_speech_ms", 350)) / 1000 / FRAME_SECONDS))
+    silence_limit = max(1, int(float(cfg.get("silence_ms", 750)) / 1000 / FRAME_SECONDS))
+    min_voiced = max(1, int(float(cfg.get("min_speech_ms", 320)) / 1000 / FRAME_SECONDS))
     max_frames = max(1, int(float(cfg.get("max_utterance_s", 12)) / FRAME_SECONDS))
     ptt_triggered = False
+    wake_triggered = False
     last_cfg_check = time.time()
     filt_state = _make_speech_filter()
+    vad = _VadSession(cfg)
 
-    while not _STOP:
-        now = time.time()
-        _sync_control()
-        if now - last_cfg_check > 1.5:
-            last_cfg_check = now
-            fresh_cfg = config()
-            fresh_setting = str(fresh_cfg.get("audio_source") or "auto")
-            if fresh_setting != source_setting or \
-                    (resolve_audio_source(fresh_setting) or "") != (target_node or ""):
-                return None, True, False
-            cfg = fresh_cfg
-            sens_key = str(cfg.get("sensitivity") or "balanced").lower()
-            start_mult, keep_mult, min_thresh = SENSITIVITY_MULT.get(
-                sens_key, SENSITIVITY_MULT["balanced"])
+    try:
+        while not _STOP:
+            now = time.time()
+            _sync_control()
+            if now - last_cfg_check > 1.5:
+                last_cfg_check = now
+                fresh_cfg = config()
+                fresh_setting = str(fresh_cfg.get("audio_source") or "auto")
+                if fresh_setting != source_setting or \
+                        (resolve_audio_source(fresh_setting) or "") != (target_node or ""):
+                    return None, True, False
+                cfg = fresh_cfg
+                vad._sync_cfg(cfg)
+                silence_limit = max(1, int(float(cfg.get("silence_ms", 750)) / 1000 / FRAME_SECONDS))
+                min_voiced = max(1, int(float(cfg.get("min_speech_ms", 320)) / 1000 / FRAME_SECONDS))
+                max_frames = max(1, int(float(cfg.get("max_utterance_s", 12)) / FRAME_SECONDS))
 
-        if _consume_trigger():
-            _PAUSED_UNTIL = 0.0
-            ptt_triggered = True
-            _set_status("hearing", paused=False, paused_until=0,
-                        last_action="push-to-talk")
+            if _consume_trigger():
+                _PAUSED_UNTIL = 0.0
+                ptt_triggered = True
+                _set_status("hearing", paused=False, paused_until=0,
+                            last_action="push-to-talk")
 
-        if _PAUSED_UNTIL and now < _PAUSED_UNTIL:
-            _set_status("paused", paused=True, paused_until=_PAUSED_UNTIL, level=0)
-            time.sleep(0.25)
-            continue
-        if _PAUSED_UNTIL and now >= _PAUSED_UNTIL:
-            _PAUSED_UNTIL = 0.0
-            _set_status("listening", paused=False, paused_until=0)
+            if _PAUSED_UNTIL and now < _PAUSED_UNTIL:
+                _set_status("paused", paused=True, paused_until=_PAUSED_UNTIL, level=0)
+                time.sleep(0.25)
+                continue
+            if _PAUSED_UNTIL and now >= _PAUSED_UNTIL:
+                _PAUSED_UNTIL = 0.0
+                _set_status("listening", paused=False, paused_until=0)
 
-        chunk = _read_exact(proc.stdout, FRAME_BYTES)
-        if len(chunk) < FRAME_BYTES:
-            return None, True, ptt_triggered
+            chunk = _read_exact(proc.stdout, FRAME_BYTES)
+            if len(chunk) < FRAME_BYTES:
+                return None, True, ptt_triggered or wake_triggered
 
-        # Always drain PipeWire frames while speaking + 350ms acoustic echo guard.
-        if tts.is_speaking() or tts.last_spoke_age() < 0.35:
-            pre.clear()
-            frames.clear()
-            in_speech = False
-            silence_frames = 0
-            above = 0
-            continue
-
-        rms, filt_state = _rms(chunk, filt_state)
-        level = _level_from_rms(rms, noise if (len(calibration) >= 20 and not fixed_threshold) else 0.0)
-        _set_status("hearing" if (in_speech or ptt_triggered) else "listening",
-                    level=level)
-
-        if not fixed_threshold and len(calibration) < 20:
-            # Skip zero-filled HFP startup frames so threshold isn't poisoned.
-            if rms > 0.5 or len(calibration) > 0:
-                calibration.append(rms)
-            pre.append(chunk)
-            if len(calibration) == 20:
-                ordered = sorted(calibration)
-                noise = max(20.0, ordered[max(0, len(ordered) // 3)])
-                threshold = _compute_threshold(noise, sens_key, min_thresh, start_mult)
-                _set_status("listening", threshold=int(threshold))
-            continue
-
-        if not in_speech:
-            pre.append(chunk)
-            if rms > threshold:
-                above += 1
-                if above >= 3:
-                    in_speech = True
-                    frames = list(pre)
-                    pre.clear()
-                    voiced_frames = above
-                    silence_frames = 0
-                    _set_status("hearing", last_heard="")
-            else:
-                above = 0
-                if not fixed_threshold and rms > 0.5:
-                    noise = noise * 0.992 + min(rms, noise * 2.2) * 0.008
-                    threshold = _compute_threshold(noise, sens_key, min_thresh, start_mult)
-        else:
-            frames.append(chunk)
-            keep_thresh = max(noise * 1.25, threshold * keep_mult) if noise > 400.0 else (threshold * keep_mult)
-            if rms > keep_thresh:
-                voiced_frames += 1
+            # Always drain PipeWire frames while speaking + 350ms acoustic echo guard.
+            if tts.is_speaking() or tts.last_spoke_age() < 0.35:
+                pre.clear()
+                frames.clear()
+                in_speech = False
                 silence_frames = 0
-            else:
-                silence_frames += 1
-            if (silence_frames >= silence_limit and voiced_frames >= min_voiced) or \
-                    len(frames) >= max_frames:
-                if voiced_frames < min_voiced:
-                    in_speech = False
-                    frames.clear()
-                    silence_frames = 0
+                above = 0
+                wake_triggered = False
+                vad.reset()
+                continue
+
+            rms, filt_state = _rms(chunk, filt_state)
+            level = _level_from_rms(rms, vad.noise if (len(vad.calibration) >= 25 and not vad.fixed_threshold) else 0.0)
+            _set_status("hearing" if (in_speech or ptt_triggered or wake_triggered) else "listening",
+                        level=level)
+
+            ready, speech_start, speech_keep, wake_hit = vad.step(chunk, rms)
+            if wake_hit:
+                wake_triggered = True
+            if not ready:
+                pre.append(chunk)
+                continue
+
+            if not in_speech:
+                pre.append(chunk)
+                if speech_start:
+                    above += 1
+                    if above >= 2 or wake_hit:
+                        in_speech = True
+                        frames = list(pre)
+                        pre.clear()
+                        voiced_frames = above
+                        silence_frames = 0
+                        _set_status("hearing", last_heard="")
+                else:
                     above = 0
-                    continue
-                path = STATE / "voice" / time.strftime("khonshu-%Y%m%d-%H%M%S.wav")
-                _write_wav(path, frames)
-                print(f"🎧 heard {len(frames) * FRAME_SECONDS:.1f}s of speech", flush=True)
-                return path, False, ptt_triggered
-    return None, False, ptt_triggered
+            else:
+                frames.append(chunk)
+                if speech_keep:
+                    voiced_frames += 1
+                    silence_frames = 0
+                else:
+                    silence_frames += 1
+                # Give tiny single-word wake phrases extra grace without slowing normal commands.
+                short_grace = 12 if (not wake_triggered and voiced_frames < 12 and not (time.time() < _FOLLOW_UP_UNTIL)) else 0
+                eff_silence = silence_limit + short_grace + (8 if wake_triggered and voiced_frames < 12 else 0)
+                if (silence_frames >= eff_silence and voiced_frames >= min_voiced) or \
+                        len(frames) >= max_frames:
+                    if voiced_frames < min_voiced:
+                        in_speech = False
+                        frames.clear()
+                        silence_frames = 0
+                        above = 0
+                        wake_triggered = False
+                        vad.reset()
+                        continue
+                    # If openWakeWord is active and wake is required outside follow-up, drop non-wake chatter without calling STT.
+                    in_followup = time.time() < _FOLLOW_UP_UNTIL
+                    need_oww = vad.wake_active and bool(cfg.get("require_wake_word", True)) and not ptt_triggered and not in_followup
+                    if need_oww and not wake_triggered:
+                        in_speech = False
+                        frames.clear()
+                        silence_frames = 0
+                        above = 0
+                        vad.reset()
+                        continue
+                    path = STATE / "voice" / time.strftime("khonshu-%Y%m%d-%H%M%S.wav")
+                    _write_wav(path, frames)
+                    print(f"🎧 heard {len(frames) * FRAME_SECONDS:.1f}s of speech", flush=True)
+                    vad.reset()
+                    return path, False, (ptt_triggered or wake_triggered)
+        return None, False, (ptt_triggered or wake_triggered)
+    finally:
+        vad.close()
 
 
 def _stop_recorder(proc: subprocess.Popen | None) -> None:
