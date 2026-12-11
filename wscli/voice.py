@@ -54,12 +54,17 @@ _HALLUCINATIONS = {
     "you", "you.", "thank you", "thank you.", "thanks for watching",
     "thanks for watching.", "thank you for watching",
     "thank you for watching.", "bye", "bye.", "goodbye", "goodbye.",
-    "subscribe", "silence", "music", "applause", "hmm", "uh", "um",
+    "subscribe", "silence", "music", "applause",
+    "hmm", "hm", "uh", "um", "ew", "ew.", "ah", "ah.", "oh", "oh.", "er", "mm",
 }
 
 
 def config() -> dict:
     cfg = dict(DEFAULT)
+    kh = load_json(CONF / "khonshu.json", {}) or {}
+    for key in ("stt_model", "stt_device", "use_audio_worker", "wake_model"):
+        if key in kh and kh[key] != "":
+            cfg[key] = kh[key]
     cfg.update(load_json(CONFIG_PATH, {}))
     return cfg
 
@@ -187,21 +192,11 @@ def stt_backend() -> dict:
 
 
 def build_whisper_prompt() -> str:
-    """Build a short domain prompt with project & workspace names for accurate STT."""
-    parts = [
-        "Khonshu, open terminal, go to directory, open folder, open dashboard,",
-        "guardian check, security status, top network talkers, journal report,",
-        "health scan, snapshot, workspace, Downloads, Documents, Desktop, Projects",
-    ]
-    root = HOME / "Projects"
-    try:
-        projects = sorted(p.name for p in root.iterdir()
-                          if p.is_dir() and not p.name.startswith("."))[:16]
-        if projects:
-            parts.append(", ".join(projects))
-    except OSError:
-        pass
-    return " ".join(parts)[:420]
+    """Build a short natural-English prompt for accurate command STT without slug leakage."""
+    return (
+        "Khonshu, open terminal, open folder, open YouTube, open Chrome, "
+        "check security status, start agy, type ls, npm run dev, Projects, Downloads."
+    )
 
 
 def clean_transcript(text: str) -> str:
@@ -216,7 +211,9 @@ def clean_transcript(text: str) -> str:
         return ""
     if cleaned.lower() in _HALLUCINATIONS:
         return ""
-    # Drop pure punctuation or repeated single noise syllables.
+    # Drop pure punctuation, tiny noise interjections, or drawn-out character noise.
+    if re.search(r"([a-zA-Z])\1{4,}", cleaned):
+        return ""
     alpha = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
     if len(alpha) < 2:
         return ""
@@ -819,9 +816,18 @@ def status() -> None:
     voice_status = tts.status()
     srv_meta = load_json(WHISPER_SERVER_INFO, {}) or {}
     srv_up = bool(srv_meta.get("url") and _server_alive(srv_meta["url"], 0.4))
+    live_dev = srv_meta.get("device", "")
+    if srv_up and str(srv_meta.get("url", "")).startswith("unix://"):
+        try:
+            ping, _ = audio_ipc.rpc(str(AUDIO_SOCK), {"cmd": "ping"}, timeout=0.5)
+            live_dev = str(ping.get("device") or live_dev)
+        except (OSError, ValueError, EOFError):
+            pass
+    dev_tag = f" · {live_dev}" if (srv_up and live_dev) else ""
     print("Khonshu voice")
     print(f"  STT backend : {backend['kind']}"
           + (f" ({Path(backend['command']).name})" if backend["command"] else "")
+          + dev_tag
           + (" [warm server]" if srv_up else ""))
     print(f"  model file  : {backend['model'] or cfg.get('whisper_model') or '—'}")
     print(f"  duration    : {cfg.get('duration')}s")
