@@ -715,6 +715,67 @@ def _read_terminal(lines: int = 50) -> str:
     return (res.stdout or "").strip() if res.returncode == 0 else ""
 
 
+def _detect_project_command(path: Path, mode: str = "dev") -> tuple[str, str]:
+    """Detect the command to run/build/test a project directory."""
+    pkg = path / "package.json"
+    if pkg.exists():
+        data = load_json(pkg, {}) or {}
+        scripts = data.get("scripts") or {}
+        mgr = "npm"
+        if (path / "pnpm-lock.yaml").exists() and which("pnpm"):
+            mgr = "pnpm"
+        elif (path / "yarn.lock").exists() and which("yarn"):
+            mgr = "yarn"
+        elif (path / "bun.lockb").exists() and which("bun") and not (path / "package-lock.json").exists():
+            mgr = "bun"
+        order = {
+            "test": ("test", "test:backend", "lint"),
+            "build": ("build", "build:all", "typecheck"),
+        }.get(mode, ("dev", "start", "serve", "dev:all", "preview"))
+        for key in order:
+            if key in scripts:
+                if mgr == "npm":
+                    cmd = "npm test" if key == "test" else f"npm run {key}"
+                elif mgr == "yarn":
+                    cmd = f"yarn {key}"
+                else:
+                    cmd = f"{mgr} run {key}" if key != "test" else f"{mgr} test"
+                return cmd, f"package.json ({key})"
+
+    if (path / "manage.py").exists():
+        py = str(path / ".venv/bin/python") if (path / ".venv/bin/python").exists() else "python3"
+        return (f"{py} manage.py test" if mode == "test" else f"{py} manage.py runserver"), "Django manage.py"
+
+    if (path / "Cargo.toml").exists():
+        return ("cargo test" if mode == "test" else "cargo run"), "Cargo.toml"
+
+    if (path / "go.mod").exists():
+        return ("go test ./..." if mode == "test" else "go run ."), "go.mod"
+
+    if (path / "pyproject.toml").exists():
+        if mode == "test" or (path / "tests").is_dir():
+            return "pytest", "pyproject.toml"
+        for entry in ("main.py", "app.py", "server.py"):
+            if (path / entry).exists():
+                py = str(path / ".venv/bin/python") if (path / ".venv/bin/python").exists() else "python3"
+                return f"{py} {entry}", entry
+
+    if (path / "Makefile").exists():
+        try:
+            mk = (path / "Makefile").read_text(encoding="utf-8", errors="replace")
+            for target_name in (("test",) if mode == "test" else ("dev", "run", "start", "serve")):
+                if re.search(rf"^{target_name}\s*:", mk, flags=re.M):
+                    return f"make {target_name}", f"Makefile ({target_name})"
+        except OSError:
+            pass
+        return "make", "Makefile"
+
+    if (path / "compose.yml").exists() or (path / "compose.yaml").exists() or (path / "docker-compose.yml").exists():
+        return "docker compose up", "Docker Compose"
+
+    return "", ""
+
+
 def _terminal_command(path: Path, run_cmd: str = "") -> list[str] | None:
     shell_args = ["zsh", "-ic", f"{run_cmd}; exec zsh"] if run_cmd else []
     if which("ptyxis"):
