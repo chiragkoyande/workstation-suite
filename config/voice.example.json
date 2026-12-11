@@ -1,6 +1,9 @@
 {
   "duration": 6,
-  "model": "mistral",
+  "model": "qwen3:4b-instruct-2507-q4_K_M",
+  "stt_model": "small.en",
+  "stt_device": "auto",
+  "use_audio_worker": true,
   "stt_command": "",
   "whisper_model": "",
   "speak_replies": true
