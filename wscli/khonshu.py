@@ -43,9 +43,7 @@ HEADSET_DOUBLE_TAP_WINDOW_S = 0.55
 WAKE_WORD = "khonshu"
 BUILTIN_WAKE_WORDS = [
     "khonshu", "khonsu", "konshu", "konchu", "konshoo", "khanshu",
-    "consu", "conshu", "conshoe", "conshoo", "konshoe", "khonshoe",
-    "khonshuu", "khonsoo", "konsu", "qanshu", "quanshu", "kanshu",
-    "canshu", "kanchu", "khanchu", "qonshu", "honshu",
+    "conshu", "khonshuu", "khonsoo", "qonshu",
 ]
 RATE = 16000
 FRAME_BYTES = 1600  # 50 ms, mono s16le
@@ -235,40 +233,48 @@ def _phonetic_wake(clean: str) -> str:
     return s
 
 
+_NON_WAKE_WORDS = {
+    "console", "consult", "consume", "control", "continue", "confirm", "config",
+    "consider", "connect", "content", "contact", "constant", "context",
+    "honest", "issues", "issue",
+}
+
+
 def _wake_token(word: str, variants: list[str]) -> bool:
     clean = re.sub(r"[^a-z]", "", word.lower())
-    if not clean:
+    if len(clean) < 5 or clean in _NON_WAKE_WORDS:
         return False
     if clean in variants:
         return True
-    if len(clean) >= 5 and _phonetic_wake(clean) == "konsu":
+    if len(clean) >= 6 and _phonetic_wake(clean) == "konsu":
         return True
-    if len(clean) < 4:
+    if clean.endswith(("le", "me", "lt", "nt", "st", "nd", "ed", "ing", "tion")):
         return False
     for variant in variants:
-        if abs(len(clean) - len(variant)) > 3:
+        if len(variant) < 6 or abs(len(clean) - len(variant)) > 2:
             continue
-        if difflib.SequenceMatcher(None, clean, variant).ratio() >= 0.78:
+        if difflib.SequenceMatcher(None, clean, variant).ratio() >= 0.88:
             return True
     return False
 
 
 def strip_wake(text: str, cfg: dict | None = None) -> tuple[str, bool]:
-    """Return (request, wake_heard). Works with one- or two-word mishearings."""
+    """Return (request, wake_heard). Preserves words before or after the wake word."""
     cfg = cfg or config()
     variants = _wake_variants(cfg)
     words = text.strip().split()
     if not words:
         return "", False
-    # Handle "hey khonshu ...", "ok khonshu ..." cleanly.
     max_variant = max((len(item) for item in variants), default=len(WAKE_WORD))
-    for idx in range(min(4, len(words) - 1)):
+    for idx in range(len(words) - 1):
         pair = re.sub(r"[^a-z]", "", (words[idx] + words[idx + 1]).lower())
-        if len(pair) <= max_variant and _wake_token(pair, variants):
-            return " ".join(words[idx + 2:]).strip(" ,.!?-"), True
-    for idx, word in enumerate(words[:6]):
+        if 5 <= len(pair) <= max_variant and _wake_token(pair, variants):
+            rest = " ".join(words[:idx] + words[idx + 2:]).strip(" ,.!?-")
+            return rest, True
+    for idx, word in enumerate(words):
         if _wake_token(word, variants):
-            return " ".join(words[idx + 1:]).strip(" ,.!?-"), True
+            rest = " ".join(words[:idx] + words[idx + 1:]).strip(" ,.!?-")
+            return rest, True
     return text.strip(), False
 
 
