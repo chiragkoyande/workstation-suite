@@ -1834,9 +1834,20 @@ def dispatch(text: str, source: str = "voice", cwd: str | None = None,
         if source == "daemon":
             _set_status("acting", last_action="run_command")
         safe = bool(cfg.get("auto_run_readonly", True)) and _read_only(command)
-        rc, output = voice.execute_capture(
-            command, show_window=bool(cfg.get("show_command_output", False)),
-            confirm=not safe)
+        run_cwd = cwd or _ACTIVE_CWD or os.getcwd()
+        if run_cwd and Path(run_cwd).is_dir():
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(run_cwd)
+                rc, output = voice.execute_capture(
+                    command, show_window=bool(cfg.get("show_command_output", False)),
+                    confirm=not safe)
+            finally:
+                os.chdir(prev_cwd)
+        else:
+            rc, output = voice.execute_capture(
+                command, show_window=bool(cfg.get("show_command_output", False)),
+                confirm=not safe)
         if rc == 0:
             spoken = output if output and len(output) <= 500 else (
                 "Command finished." if not output else output.splitlines()[-1][:300])
@@ -1849,32 +1860,147 @@ def dispatch(text: str, source: str = "voice", cwd: str | None = None,
         return rc
 
     if action == "open_terminal":
-        path = _resolve_dir(target, cwd)
+        path = _resolve_dir(target, cwd, allow_empty_cwd=True)
         if not path and command:
-            path = _resolve_dir(_target_from_command(command), cwd)
+            hint = _target_from_command(command)
+            if hint:
+                path = _resolve_dir(hint, cwd, allow_empty_cwd=False)
         if not path:
             _say(f"I could not find a directory matching “{target}”.", source=source)
             if source == "daemon":
                 _set_status("listening")
             return 1
         final_path = path if not path.is_file() else path.parent
-        command_line = _terminal_command(final_path)
-        if not command_line:
+        run_cmd = _strip_terminal_wrapper(command)
+        if run_cmd:
+            if not _safe_terminal_startup(run_cmd):
+                if not voice._confirm_command(run_cmd):
+                    _say("Cancelled.", source=source)
+                    if source == "daemon":
+                        _set_status("listening")
+                    return 0
+        if not _open_live_terminal(final_path, run_cmd=run_cmd):
             _say("I could not find a terminal application.", source=source)
             if source == "daemon":
                 _set_status("listening")
             return 1
-        _spawn(command_line)
         _ACTIVE_CWD = str(final_path)
-        _say(f"Opening a terminal in {final_path}.", source=source)
+        if run_cmd:
+            _say(reply or f"Starting {run_cmd} in {final_path.name}.", source=source)
+        else:
+            _say(f"Opening terminal in {final_path.name}.", source=source)
+        if source == "daemon":
+            _set_status("listening")
+        return 0
+
+    if action == "type_terminal":
+        typed = _strip_terminal_wrapper(command or target)
+        if not typed:
+            _say("What should I type?", source=source)
+            if source == "daemon":
+                _set_status("listening")
+            return 1
+        base_dir = _resolve_dir("", cwd, allow_empty_cwd=True) or HOME
+        if not _tmux_has_session() or not _tmux_attached():
+            if not _open_live_terminal(base_dir):
+                _say("Could not open terminal.", source=source)
+                if source == "daemon":
+                    _set_status("listening")
+                return 1
+            time.sleep(0.45)
+        if typed == "__CTRL_C__":
+            _send_tmux_command("", raw_key="C-c")
+            _say(reply or "Sent Control C.", source=source)
+            if source == "daemon":
+                _set_status("listening")
+            return 0
+        if not _safe_terminal_startup(typed):
+            if not voice._confirm_command(typed):
+                _say("Cancelled.", source=source)
+                if source == "daemon":
+                    _set_status("listening")
+                return 0
+        ok = _send_tmux_command(typed, press_enter=True)
+        _say(reply or (f"Typed {typed}." if ok else "Could not type into terminal."), source=source)
+        if source == "daemon":
+            _set_status("listening")
+        return 0 if ok else 1
+
+    if action == "run_project":
+        mode = command if command in ("dev", "build", "test") else "dev"
+        path = _resolve_dir(target, cwd, allow_empty_cwd=True)
+        if not path:
+            _say(f"I could not find project {target}.", source=source)
+            if source == "daemon":
+                _set_status("listening")
+            return 1
+        proj_cmd, origin = _detect_project_command(path, mode=mode)
+        if not proj_cmd:
+            _say(f"No runnable project script found in {path.name}.", source=source)
+            if source == "daemon":
+                _set_status("listening")
+            return 1
+        if not _safe_terminal_startup(proj_cmd):
+            if not voice._confirm_command(proj_cmd):
+                _say("Cancelled.", source=source)
+                if source == "daemon":
+                    _set_status("listening")
+                return 0
+        if not _open_live_terminal(path, run_cmd=proj_cmd):
+            _say("Could not launch terminal.", source=source)
+            if source == "daemon":
+                _set_status("listening")
+            return 1
+        _ACTIVE_CWD = str(path)
+        _say(reply or f"Running {proj_cmd} in {path.name}.", source=source)
+        if source == "daemon":
+            _set_status("listening")
+        return 0
+
+    if action == "read_terminal":
+        captured = _read_terminal(55)
+        if not captured:
+            _say("No active Khonshu terminal output yet.", source=source)
+            if source == "daemon":
+                _set_status("listening")
+            return 0
+        if command == "fix":
+            advice = ai.fix(error=captured[-2500:], cwd=_ACTIVE_CWD or str(HOME))
+            short = " ".join(advice.splitlines()[:3])[:300] if advice else "Could not analyze error."
+            _say(short, source=source, output=captured)
+        else:
+            tail_lines = [ln.strip() for ln in captured.splitlines() if ln.strip()][-4:]
+            _say(" ; ".join(tail_lines)[:260] or "Terminal is blank.", source=source, output=captured)
+        if source == "daemon":
+            _set_status("listening")
+        return 0
+
+    if action == "media_volume":
+        ok, msg = _media_volume(command)
+        _say(reply or msg, source=source)
+        if source == "daemon":
+            _set_status("listening")
+        return 0 if ok else 1
+
+    if action == "read_clipboard":
+        res = run(["wl-paste", "-n"], timeout=3) if which("wl-paste") else None
+        clip = (res.stdout or "").strip() if (res and res.returncode == 0) else ""
+        _say((f"Clipboard has: {clip[:220]}" if clip else "Clipboard is empty."), source=source, output=clip)
         if source == "daemon":
             _set_status("listening")
         return 0
 
     if action == "open_directory":
-        path = _resolve_dir(target, cwd)
+        if not target or _clean_dir_phrase(target).lower() in ("", "folder", "directory", "the folder"):
+            _say("Which folder would you like me to open?", source=source)
+            if source == "daemon":
+                _set_status("listening")
+            return 0
+        path = _resolve_dir(target, cwd, allow_empty_cwd=False)
         if not path and command:
-            path = _resolve_dir(_target_from_command(command), cwd)
+            hint = _target_from_command(command)
+            if hint:
+                path = _resolve_dir(hint, cwd, allow_empty_cwd=False)
         if not path:
             _say(f"I could not find a directory matching “{target}”.", source=source)
             if source == "daemon":
