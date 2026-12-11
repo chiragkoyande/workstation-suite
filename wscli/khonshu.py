@@ -776,6 +776,36 @@ def _detect_project_command(path: Path, mode: str = "dev") -> tuple[str, str]:
     return "", ""
 
 
+def _media_volume(action_name: str) -> tuple[bool, str]:
+    """Handle volume and media playback controls cleanly."""
+    if action_name == "volume_up":
+        if which("wpctl"):
+            run(["wpctl", "set-volume", "-l", "1.2", "@DEFAULT_AUDIO_SINK@", "10%+"], timeout=3)
+            return True, "Volume up."
+    elif action_name == "volume_down":
+        if which("wpctl"):
+            run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "10%-"], timeout=3)
+            return True, "Volume down."
+    elif action_name == "mute":
+        if which("wpctl"):
+            run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"], timeout=3)
+            return True, "Muted."
+    elif action_name == "unmute":
+        if which("wpctl"):
+            run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], timeout=3)
+            return True, "Unmuted."
+    elif action_name in ("play_pause", "pause_media", "play_media"):
+        ok = _forward_mpris_media_key("pause" if action_name == "pause_media" else "play")
+        return ok, ("Done." if ok else "No media player is active.")
+    elif action_name == "next_track":
+        ok = _forward_mpris_media_key("next")
+        return ok, ("Next track." if ok else "No media player is active.")
+    elif action_name == "prev_track":
+        ok = _forward_mpris_media_key("previous")
+        return ok, ("Previous track." if ok else "No media player is active.")
+    return False, "Audio control unavailable."
+
+
 def _terminal_command(path: Path, run_cmd: str = "") -> list[str] | None:
     shell_args = ["zsh", "-ic", f"{run_cmd}; exec zsh"] if run_cmd else []
     if which("ptyxis"):
@@ -2124,7 +2154,12 @@ def _forward_mpris_media_key(key: str = "play") -> bool:
         except Exception:
             continue
 
-    method = "Pause" if (key == "pause" and chosen_status == "Playing") else "PlayPause"
+    method_map = {
+        "pause": "Pause" if chosen_status == "Playing" else "PlayPause",
+        "next": "Next",
+        "previous": "Previous",
+    }
+    method = method_map.get(key, "PlayPause")
     try:
         bus.call_sync(
             chosen, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
