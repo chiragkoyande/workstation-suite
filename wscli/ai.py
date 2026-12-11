@@ -11,7 +11,7 @@ from . import db
 from .util import CONF, STATE, log, load_json, run, save_json, which
 
 CONFIG_PATH = CONF / "ai.json"
-DEFAULT = {"model": "mistral", "url": "http://127.0.0.1:11434", "keep_alive": "30s"}
+DEFAULT = {"model": "qwen3:4b-instruct-2507-q4_K_M", "url": "http://127.0.0.1:11434", "keep_alive": "10m"}
 _started_by_us = False
 
 
@@ -19,6 +19,74 @@ def config() -> dict:
     cfg = dict(DEFAULT)
     cfg.update(load_json(CONFIG_PATH, {}))
     return cfg
+
+
+_STARTED_MODELS_CACHE: tuple[float, list[str]] = (0.0, [])
+
+
+def _installed_models() -> list[str]:
+    global _STARTED_MODELS_CACHE
+    ts, cached = _STARTED_MODELS_CACHE
+    if time.time() - ts < 15.0 and cached:
+        return cached
+    cfg = config()
+    try:
+        with urllib.request.urlopen(cfg["url"].rstrip("/") + "/api/tags", timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        names = [str(item.get("name") or "") for item in (data.get("models") or []) if item.get("name")]
+        _STARTED_MODELS_CACHE = (time.time(), names)
+        return names
+    except (urllib.error.URLError, OSError, ValueError):
+        return cached
+
+
+def resolve_model(preferred: str | None = None) -> str:
+    """Return *preferred* if installed in Ollama, else best available installed model."""
+    wanted = (preferred or config()["model"]).strip()
+    installed = _installed_models()
+    if not installed:
+        return wanted
+    if wanted in installed or f"{wanted}:latest" in installed:
+        return wanted
+    for pref in ("qwen3:4b-instruct-2507-q4_K_M", "qwen3:4b-instruct", "qwen2.5:3b",
+                 "qwen2.5", "qwen3.5:4b", "llama3.2", "mistral"):
+        for name in installed:
+            if name == pref or name.startswith(pref + ":"):
+                return name
+    return installed[0]
+
+
+def _apply_model_options(payload: dict, model: str, *, num_ctx: int = 4096) -> dict:
+    """Apply latency-friendly defaults (disable hidden thinking on thinking models)."""
+    opts = dict(payload.get("options") or {})
+    opts.setdefault("temperature", 0.15)
+    opts.setdefault("num_ctx", num_ctx)
+    payload["options"] = opts
+    low = (model or "").lower()
+    if "instruct" not in low and any(tag in low for tag in ("qwen3", "deepseek-r1", "qwq")):
+        payload.setdefault("think", False)
+    return payload
+
+
+def _post_json(endpoint: str, payload: dict, timeout: float = 180) -> tuple[int, dict, str]:
+    cfg = config()
+    url = cfg["url"].rstrip("/") + endpoint
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8")), ""
+    except urllib.error.HTTPError as exc:
+        err = exc.read().decode("utf-8", "replace")[:400]
+        if exc.code == 400 and "think" in payload and "think" in err.lower():
+            retry = dict(payload)
+            retry.pop("think", None)
+            return _post_json(endpoint, retry, timeout=timeout)
+        return exc.code, {}, f"AI error: HTTP {exc.code}: {err}"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return 0, {}, f"AI error: {exc}"
 
 
 def server_alive(timeout: float = 1.5) -> bool:
@@ -59,33 +127,36 @@ def ensure_server(wait: float = 15.0) -> bool:
     return False
 
 
+def warm_model(model: str | None = None) -> bool:
+    """Pre-load *model* into GPU VRAM so the first voice request has zero cold-start lag."""
+    cfg = config()
+    chosen = resolve_model(model or cfg["model"])
+    payload = {
+        "model": chosen,
+        "keep_alive": cfg.get("keep_alive", "10m"),
+    }
+    status, _body, err = _post_json("/api/generate", payload, timeout=45)
+    return status == 200 and not err
+
+
 def _request(prompt: str, system: str = "", model: str | None = None,
              json_mode: bool = False, timeout: float = 180) -> str:
     cfg = config()
-    payload = {
-        "model": model or cfg["model"],
+    chosen = resolve_model(model or cfg["model"])
+    payload = _apply_model_options({
+        "model": chosen,
         "prompt": prompt,
         "stream": False,
-        "keep_alive": cfg.get("keep_alive", "30s"),
-        "options": {"temperature": 0.2},
-    }
+        "keep_alive": cfg.get("keep_alive", "10m"),
+    }, chosen)
     if system:
         payload["system"] = system
     if json_mode:
         payload["format"] = "json"
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        cfg["url"] + "/api/generate", data=data,
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        return (body.get("response") or "").strip()
-    except urllib.error.HTTPError as exc:
-        return f"AI error: HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}"
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        return f"AI error: {exc}"
+    _status, body, err = _post_json("/api/generate", payload, timeout=timeout)
+    if err:
+        return err
+    return (body.get("response") or "").strip()
 
 
 def generate(prompt: str, system: str = "", json_mode: bool = False,
