@@ -159,6 +159,26 @@ def _request(prompt: str, system: str = "", model: str | None = None,
     return (body.get("response") or "").strip()
 
 
+def chat_tools(messages: list[dict], tools: list[dict], *, model: str | None = None,
+               timeout: float = 45) -> tuple[dict, str]:
+    """Call Ollama /api/chat with native tool definitions."""
+    if not ensure_server():
+        return {}, "Ollama is not reachable."
+    cfg = config()
+    chosen = resolve_model(model or cfg["model"])
+    payload = _apply_model_options({
+        "model": chosen,
+        "messages": messages,
+        "tools": tools,
+        "stream": False,
+        "keep_alive": cfg.get("keep_alive", "10m"),
+    }, chosen)
+    _status, body, err = _post_json("/api/chat", payload, timeout=timeout)
+    if err:
+        return {}, err
+    return (body.get("message") or {}), ""
+
+
 def generate(prompt: str, system: str = "", json_mode: bool = False,
              mode: str = "ask", model: str | None = None,
              timeout: float = 180) -> str:
@@ -239,37 +259,56 @@ def fix(error: str = "", command: str = "", cwd: str = "", exit_code: str = "") 
 
 INTENT_SYSTEM = """You are Khonshu, the intent router for a local Linux voice assistant on THIS Fedora machine.
 Return strict JSON only, no markdown:
-{"action":"answer|run_command|open_terminal|open_directory|open_app|open_dashboard|workspace|guardian_status|guardian_check|network_top|journal_report|time_machine_list|heal|screenshot|note|stop|none","reply":"short sentence","command":"shell command if action=run_command","target":"directory name, app name, workspace, or note text"}
+{"action":"answer|run_command|open_terminal|open_directory|open_app|open_dashboard|workspace|guardian_status|guardian_check|network_top|journal_report|time_machine_list|heal|screenshot|note|stop|none","reply":"short sentence","command":"shell command if action=run_command or startup command inside open_terminal","target":"directory name, app name, workspace, or note text"}
 
 Actions:
-- open_terminal: user wants a terminal, shell, console, or to work/cd in a directory/project.
-  CRITICAL: Always put the directory name or path in "target" when the user names one!
-  Examples:
-  "open terminal" -> {"action":"open_terminal","reply":"Opening a terminal.","command":"","target":""}
-  "open terminal in workstation suite" -> {"action":"open_terminal","reply":"Opening terminal in workstation suite.","command":"","target":"workstation suite"}
-  "go to downloads directory" -> {"action":"open_terminal","reply":"Opening terminal in Downloads.","command":"","target":"downloads"}
-  Do NOT put cd/ptyxis in "command".
-- open_directory: user explicitly wants the file manager / folder window (e.g. "open downloads folder", "open files in Projects"). Put the directory name in "target".
-- open_app: user wants an application by name (firefox, files, settings, code, wireshark, slack, calculator, monitor). Put app name in "target".
+- open_terminal: user wants a terminal/shell, to work/cd in a directory, or to run a CLI/TUI tool in a terminal.
+  Put the directory name in "target" when named (empty if none), and if the user wants a command/CLI started inside that terminal (e.g. "in the terminal of Projects type agy", "start antigravity cli"), put that command (e.g. "agy") in "command". Do NOT put cd/ptyxis in "command".
+- open_directory: ONLY when user explicitly names a folder to open in the file manager. If they say "open the folder" without naming which folder, use "answer" and ask which folder.
+- open_app: user wants a GUI application by name (firefox, files, settings, code, wireshark, slack, calculator, monitor). Put app name in "target".
 - open_dashboard: user wants the workstation dashboard, overview, or a dashboard page. Put page name in "target" if mentioned.
 - workspace: user wants to switch desktop/workspace. target is a number or workspace name.
-- guardian_status: asks about security posture, firewall, suspicious changes, listeners, "am I safe".
-- guardian_check: asks to run a security check/scan now.
-- network_top: asks what is using the network, top talkers, connections, bandwidth.
-- journal_report: asks for today's report, standup, what they did today.
-- time_machine_list: asks about snapshots, rewind points, recent risky changes.
-- heal: asks to check/repair the dev environment, ports, services, tools.
-- screenshot: asks to take a screenshot.
-- run_command: the user asks to run something, OR asks a machine question that a safe read-only
-  command can answer (kernel, disk, memory, ports, processes, uptime, git status, services).
-  Put the exact Fedora/zsh command in "command".
-- answer: general knowledge or conversation only. Never invent machine-specific facts.
+- guardian_status / guardian_check / network_top / journal_report / time_machine_list / heal / screenshot: workstation suite tools.
+- run_command: user asks a machine question or asks to run a command directly (kernel, disk, memory, ports, processes, uptime, git status, services). Put exact Fedora/zsh command in "command".
+- answer: general conversation, factual answer, or brief clarifying question when ambiguous. Never invent machine-specific facts or guess a random directory.
 - note: user asks to remember something. target is the note text.
 - stop: user says stop, cancel, never mind, quiet, or sleep.
 - none: no action.
-- Prefer open_terminal/open_directory/open_app over run_command for launching GUI things.
-- Use dnf, never apt/apt-get. If unsure, use answer with a short clarifying reply.
-- "reply" is what Khonshu says aloud, one short natural sentence."""
+- Use dnf, never apt/apt-get. "reply" is spoken aloud: one short natural sentence."""
+
+TOOL_SYSTEM = """You are Khonshu, a fast full local Linux desktop assistant on Fedora (GNOME, Wayland, zsh).
+Be accurate, decisive, and concise. Never invent facts or guess random folders.
+
+Rules:
+- Use `open_app` for desktop apps AND web apps/URLs (`YouTube`, `GitHub`, `Gmail`, `Google`, `ChatGPT`, `Claude`, `Calendar`, `Drive`, `localhost:3000`).
+- Use `open_terminal` to open a terminal (optionally in a directory and/or running a command like `agy`, `claude`, `codex`, `htop`, `nvim`).
+- Use `type_terminal` when the user says `"type ..."` (e.g. `"type ls"`, `"type npm run dev"`, `"press ctrl c"`, `"clear terminal"`) to type directly into the live Khonshu terminal window.
+- Use `run_project` when the user asks to run/start/build/test a project (e.g. `"run the project"`, `"start Opportune"`, `"run dev server"`).
+- Use `read_terminal` when the user asks what is on screen in the terminal or to check/fix a terminal error.
+- Use `media_volume` for audio/media control (`volume_up`, `volume_down`, `mute`, `play_pause`, `next`, `previous`).
+- Use `read_clipboard` when the user asks what they copied.
+- Use inspection tools (`find_directory`, `which_program`, `list_projects`) BEFORE acting if a path or binary is uncertain.
+- If the user says `"open the folder"` or `"open a project"` without naming one, ask one short clarifying question instead of guessing.
+- Keep spoken replies ultra-short (under 12 words, 1 crisp sentence) unless asked for detail."""
+
+
+def _parse_json_intent(raw: str) -> dict:
+    clean = (raw or "").strip()
+    if clean.startswith("```"):
+        clean = clean.strip("`")
+        if "{" in clean:
+            clean = clean[clean.find("{"):]
+    start, end = clean.find("{"), clean.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("no json object")
+    data = json.loads(clean[start:end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("not a dict")
+    data.setdefault("action", "answer")
+    data.setdefault("reply", "")
+    data.setdefault("command", "")
+    data.setdefault("target", "")
+    return data
 
 
 def intent(text: str, model: str | None = None, context: str = "") -> dict:
@@ -286,21 +325,81 @@ def intent(text: str, model: str | None = None, context: str = "") -> dict:
             "target": "",
         }
     try:
-        clean = raw.strip()
-        if clean.startswith("```"):
-            clean = clean.strip("`")
-            clean = clean[clean.find("{"):]
-        start, end = clean.find("{"), clean.rfind("}")
-        data = json.loads(clean[start:end + 1])
-        if not isinstance(data, dict):
-            raise ValueError
-        data.setdefault("action", "answer")
-        data.setdefault("reply", "")
-        data.setdefault("command", "")
-        data.setdefault("target", "")
-        return data
+        return _parse_json_intent(raw)
     except (ValueError, TypeError):
         return {"action": "answer", "reply": raw[:500], "command": "", "target": ""}
+
+
+def route_with_tools(text: str, tools: list[dict], inspect_fn, action_mapper,
+                     *, model: str | None = None, context: str = "",
+                     max_steps: int = 4) -> dict:
+    """Route a request using Ollama native tool-calling, with JSON fallback."""
+    chosen = resolve_model(model or config()["model"])
+    # Legacy mistral 7B does not reliably follow Ollama native tool schemas.
+    if chosen.split(":")[0].lower() == "mistral":
+        return intent(text, model=chosen, context=context)
+    user_msg = f"User request: {text}"
+    if context:
+        user_msg += f"\n\nMachine context:\n{context}"
+    messages: list[dict] = [
+        {"role": "system", "content": TOOL_SYSTEM},
+        {"role": "user", "content": user_msg},
+    ]
+    trace: list[str] = []
+    for _step in range(max_steps):
+        msg, err = chat_tools(messages, tools, model=model, timeout=45)
+        if err:
+            # Fall back cleanly if model doesn't support tool-calling.
+            if "tool" in err.lower() or "400" in err:
+                return intent(text, model=model, context=context)
+            return {
+                "action": "answer",
+                "reply": "Local AI model is currently unavailable. Direct commands still work.",
+                "command": "",
+                "target": "",
+            }
+        tool_calls = msg.get("tool_calls") or []
+        content = (msg.get("content") or "").strip()
+        if not tool_calls:
+            try:
+                parsed = _parse_json_intent(content)
+                db.x("INSERT INTO ai_log(ts, mode, prompt, response) VALUES (?,?,?,?)",
+                     (time.time(), "tool-intent", text[:4000], json.dumps(parsed)[:8000]))
+                return parsed
+            except (ValueError, TypeError):
+                if any(tok in content for tok in ("suite_tool(", "open_terminal(", "run_command(", "User request:")):
+                    return intent(text, model=model, context=context)
+                reply = content or "I am not sure what you want me to do."
+                db.x("INSERT INTO ai_log(ts, mode, prompt, response) VALUES (?,?,?,?)",
+                     (time.time(), "tool-answer", text[:4000], reply[:8000]))
+                return {"action": "answer", "reply": reply[:500], "command": "", "target": ""}
+
+        messages.append(msg)
+        for call in tool_calls:
+            fn = call.get("function") or {}
+            name = str(fn.get("name") or "")
+            raw_args = fn.get("arguments") or {}
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except ValueError:
+                    raw_args = {}
+            if not isinstance(raw_args, dict):
+                raw_args = {}
+            obs = inspect_fn(name, raw_args)
+            if obs is not None:
+                trace.append(f"{name}({raw_args})->{obs[:200]}")
+                messages.append({"role": "tool", "name": name, "content": str(obs)})
+                continue
+            mapped = action_mapper(name, raw_args, content)
+            if mapped is not None:
+                log_payload = {"trace": trace, "tool": name, "args": raw_args, "result": mapped}
+                db.x("INSERT INTO ai_log(ts, mode, prompt, response) VALUES (?,?,?,?)",
+                     (time.time(), "tool-intent", text[:4000], json.dumps(log_payload)[:8000]))
+                return mapped
+            messages.append({"role": "tool", "name": name, "content": f"Unknown tool: {name}"})
+
+    return intent(text, model=model, context=context)
 
 
 def summarize(markdown: str, instruction: str = "") -> str:
