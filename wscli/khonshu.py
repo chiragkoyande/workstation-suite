@@ -56,13 +56,18 @@ DEFAULT = {
     "always_listening": True,
     "require_wake_word": True,
     "wake_words": BUILTIN_WAKE_WORDS,
-    "model": "mistral",
+    "wake_model": "",
+    "model": "qwen3:4b-instruct-2507-q4_K_M",
     "whisper_model": "",
+    "stt_model": "small.en",
+    "stt_device": "auto",
+    "use_audio_worker": True,
+    "vad_prob_threshold": 0.48,
     "audio_source": "auto",
     "sensitivity": "balanced",
     "vad_threshold": 0,
-    "silence_ms": 850,
-    "min_speech_ms": 350,
+    "silence_ms": 550,
+    "min_speech_ms": 300,
     "max_utterance_s": 12,
     "follow_up_s": 10,
     "use_whisper_server": True,
@@ -87,6 +92,7 @@ _STATUS_LOCK = threading.Lock()
 _STATUS: dict = {}
 _PAUSED_UNTIL = 0.0
 _FOLLOW_UP_UNTIL = 0.0
+_LAST_WAKE_ACK_TS = 0.0
 _ACTIVE_CWD: str = ""
 _LAST_LEVEL = -1
 _LAST_LEVEL_TS = 0.0
@@ -605,9 +611,6 @@ def _safe_terminal_startup(command: str) -> bool:
     if head in _UNSAFE_STARTUP_CMDS:
         return False
     return bool(which(parts[0]))
-
-
-TMUX_SESSION = "khonshu"
 
 
 TMUX_SESSION = "khonshu"
@@ -2622,7 +2625,7 @@ def _status_writer() -> None:
 # --------------------------------------------------------------------------
 
 def daemon() -> int:
-    global _STOP, _GREETED, _FOLLOW_UP_UNTIL
+    global _STOP, _GREETED, _FOLLOW_UP_UNTIL, _LAST_WAKE_ACK_TS
     ensure_config()
     _merge_gui_env()
     from .util import Lock
@@ -2655,11 +2658,26 @@ def daemon() -> int:
                         rate=float(cfg.get("tts_rate") or 1.0))
 
     threading.Thread(target=_status_writer, daemon=True).start()
-    if cfg.get("use_whisper_server", True):
+    if cfg.get("use_audio_worker", True) and voice.audio_worker_available():
+        def _boot_audio():
+            ok = voice.start_audio_worker(
+                model=str(cfg.get("stt_model") or "base.en"),
+                device=str(cfg.get("stt_device") or "auto"),
+                wake_model=str(cfg.get("wake_model") or ""),
+            )
+            if not ok and cfg.get("use_whisper_server", True):
+                voice.start_whisper_server(voice.build_whisper_prompt())
+        threading.Thread(target=_boot_audio, daemon=True).start()
+    elif cfg.get("use_whisper_server", True):
         threading.Thread(
             target=lambda: voice.start_whisper_server(voice.build_whisper_prompt()),
             daemon=True,
         ).start()
+
+    def _warm_llm():
+        if ai.ensure_server(wait=8.0):
+            ai.warm_model(str(cfg.get("model") or ""))
+    threading.Thread(target=_warm_llm, daemon=True).start()
 
     proc: subprocess.Popen | None = None
     active_source_setting = ""
@@ -2728,9 +2746,14 @@ def daemon() -> int:
                 _set_status("listening", level=0)
                 continue
             if wake_heard and not request:
-                _FOLLOW_UP_UNTIL = time.time() + max(4, int(cfg.get("follow_up_s", 10)))
-                _say("Yes?", source="daemon")
-                _set_status("listening", level=0)
+                now_ts = time.time()
+                _FOLLOW_UP_UNTIL = now_ts + max(4, int(cfg.get("follow_up_s", 10)))
+                _status_doc()["last_heard"] = heard[:300]
+                _status_doc()["last_action"] = "wake"
+                _set_status("listening", last_heard=heard[:300], last_action="wake", level=0)
+                if now_ts - _LAST_WAKE_ACK_TS >= 8.0:
+                    _LAST_WAKE_ACK_TS = now_ts
+                    _say("Yes?", source="daemon")
                 continue
             if not wake_heard and (in_followup or ptt_triggered or not cfg.get("require_wake_word", True)):
                 request = heard
@@ -2747,6 +2770,7 @@ def daemon() -> int:
                 _set_status("listening", level=0)
     finally:
         _stop_recorder(proc)
+        voice.stop_audio_worker()
         voice.stop_whisper_server()
         _set_status("off", level=0)
         lock.release()
@@ -3017,10 +3041,22 @@ def status(as_json: bool = False) -> int:
           f" · follow-up {payload['follow_up_s']}s")
     print(f"  listening   : {'always' if cfg.get('always_listening') else 'push-to-talk'}"
           f" · mic {payload['audio_source']} ({payload['resolved_source']})")
+    live_dev = srv_info.get("device", "")
+    if srv_up and str(srv_info.get("url", "")).startswith("unix://"):
+        try:
+            ping, _ = audio_ipc.rpc(str(voice.AUDIO_SOCK), {"cmd": "ping"}, timeout=0.5)
+            live_dev = str(ping.get("device") or live_dev)
+        except (OSError, ValueError, EOFError):
+            pass
+    dev_tag = f" · {live_dev}" if (srv_up and live_dev) else ""
+    vad_tag = "silero" if (srv_up and str(srv_info.get("url", "")).startswith("unix://")) else "rms"
     print(f"  STT         : {stt.get('kind')} · "
           f"{Path(str(stt.get('model'))).name if stt.get('model') else '—'}"
+          f"{dev_tag} · vad {vad_tag}"
           + (" [warm server]" if srv_up else ""))
-    print(f"  LLM         : {payload['model']} ({'up' if payload['ollama_up'] else 'on-demand'})")
+    active_llm = ai.resolve_model(str(payload["model"] or "")) if payload["ollama_up"] else str(payload["model"] or "")
+    llm_note = f"{payload['model']} -> {active_llm}" if (active_llm and active_llm != payload["model"]) else str(payload["model"])
+    print(f"  LLM         : {llm_note} ({'up' if payload['ollama_up'] else 'on-demand'})")
     print(f"  TTS         : {voice_status['backend']} · {voice_status['voice'] or '—'}"
           f" · {'Indian English' if voice_status['indian_voice'] else 'fallback voice'}")
     print(f"  level       : {payload['level']}%")
