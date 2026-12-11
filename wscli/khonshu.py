@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import wave
 from collections import deque
 from pathlib import Path
@@ -1150,14 +1151,59 @@ def _fast_intent(text: str, cwd: str | None = None) -> dict | None:
     if not clean:
         return None
 
-    # Greetings / quick checks
-    if clean in ("hi", "hello", "hey", "yes", "wake up", "are you there", "are you listening"):
+    # Greetings / quick checks (avoid bare "yes" triggering false replies)
+    if clean in ("hi", "hello", "hey", "wake up", "are you there", "are you listening"):
         return {"action": "answer", "reply": "Yes, I am listening.", "command": "", "target": ""}
     if clean in ("stop", "cancel", "never mind", "nevermind", "quiet", "silence",
                  "be quiet", "shut up", "sleep", "pause", "pause listening"):
         return {"action": "stop", "reply": "Okay. Pausing for a few minutes.", "command": "", "target": ""}
     if re.match(r"^(?:what(?:'s| is)\s+(?:the\s+)?time|current time|time now)$", clean):
         return {"action": "answer", "reply": f"It is {time.strftime('%I:%M %p').lstrip('0')}.", "command": "", "target": ""}
+    if re.match(r"^(?:what(?:'s| is)\s+(?:today(?:'s)?\s+|the\s+)?date|today'?s\s+date)$", clean):
+        return {"action": "answer", "reply": f"Today is {time.strftime('%A, %B %d, %Y')}.", "command": "", "target": ""}
+    if re.search(r"\bkernel(?:\s+version)?\b", clean):
+        return {"action": "run_command", "reply": "Checking kernel version.", "command": "uname -r", "target": ""}
+    if re.search(r"\b(?:disk\s+(?:space|usage)|free\s+space|storage\s+left)\b", clean):
+        return {"action": "run_command", "reply": "Checking disk usage.", "command": "df -h / /home", "target": ""}
+    if re.search(r"\b(?:ram|memory)\s+(?:usage|status|free|left)\b", clean):
+        return {"action": "run_command", "reply": "Checking memory usage.", "command": "free -h", "target": ""}
+    if re.match(r"^(?:what(?:'s| is)\s+(?:my\s+|the\s+)?)?(?:system\s+)?uptime$", clean):
+        return {"action": "run_command", "reply": "Checking uptime.", "command": "uptime -p", "target": ""}
+
+    # Terminal opening + command ("in terminal of Projects type agy", "open terminal and run agy")
+    m = re.match(
+        r"^(?:please\s+)?(?:in\s+)?(?:a\s+|the\s+)?(?:terminal|shell|console)"
+        r"(?:\s+(?:of|in|at|for)\s+(?:the\s+)?(.+?))?\s+"
+        r"(?:and\s+)?(?:type|run|start|launch|execute)\s+(.+)$",
+        raw, flags=re.I,
+    )
+    if m:
+        dir_raw = _clean_dir_phrase(m.group(1) or "")
+        cmd_raw = m.group(2).strip().strip("\"'.,!?")
+        cli_cmd = _resolve_cli_command(cmd_raw) or cmd_raw
+        return {
+            "action": "open_terminal",
+            "reply": f"Starting {cli_cmd} in {dir_raw}." if dir_raw else f"Starting {cli_cmd} in a terminal.",
+            "command": cli_cmd,
+            "target": dir_raw,
+        }
+    m = re.match(
+        r"^(?:please\s+)?(?:open|launch|start|new)\s+(?:a\s+|an\s+|new\s+)?"
+        r"(?:terminal|shell|console|ptyxis)(?:[,\s]+(?:window|here|now))?"
+        r"(?:[,\s]+(?:in|at|to|into|inside|for|on|with)\s+(.+?))?"
+        r"\s+(?:and\s+)?(?:type|run|start|launch|execute)\s+(.+)$",
+        raw, flags=re.I,
+    )
+    if m:
+        dir_raw = _clean_dir_phrase(m.group(1) or "")
+        cmd_raw = m.group(2).strip().strip("\"'.,!?")
+        cli_cmd = _resolve_cli_command(cmd_raw) or cmd_raw
+        return {
+            "action": "open_terminal",
+            "reply": f"Starting {cli_cmd} in {dir_raw}." if dir_raw else f"Starting {cli_cmd} in a terminal.",
+            "command": cli_cmd,
+            "target": dir_raw,
+        }
 
     # Terminal opening (with optional directory)
     m = re.match(
@@ -1184,6 +1230,10 @@ def _fast_intent(text: str, cwd: str | None = None) -> dict | None:
     if m:
         tgt = _clean_dir_phrase(m.group(1))
         return {"action": "open_terminal", "reply": f"Opening a terminal in {tgt}.", "command": "", "target": tgt}
+
+    # Explicit bare "open the folder" / "open directory" without naming one -> ask instead of guessing
+    if re.match(r"^(?:please\s+)?(?:open|show)\s+(?:the\s+|a\s+)?(?:folder|directory)$", clean):
+        return {"action": "answer", "reply": "Which folder would you like me to open?", "command": "", "target": ""}
 
     # Explicit folder / file manager opening
     m = re.match(
@@ -1246,7 +1296,7 @@ def _fast_intent(text: str, cwd: str | None = None) -> dict | None:
     # Suite tools
     if re.search(r"\b(?:run|do|start)\s+(?:a\s+)?(?:security|guardian)\s+(?:check|scan)\b", clean) or clean in ("guardian check", "security check"):
         return {"action": "guardian_check", "reply": "", "command": "", "target": ""}
-    if re.search(r"\b(?:guardian|security)\s+(?:status|score|posture)\b", clean) or clean in ("am i safe", "guardian"):
+    if re.search(r"\b(?:guardian|security)\s+(?:status|score|posture|health)\b|\b(?:is\s+guardian|guardian\s+is)\s+(?:ok|okay|healthy|fine|green|good)\b", clean) or clean in ("am i safe", "guardian"):
         return {"action": "guardian_status", "reply": "", "command": "", "target": ""}
     if re.search(r"\b(?:top\s+talkers|network\s+top|using\s+(?:the\s+)?network|network\s+status|network\s+activity)\b", clean):
         return {"action": "network_top", "reply": "", "command": "", "target": ""}
@@ -1265,22 +1315,138 @@ def _fast_intent(text: str, cwd: str | None = None) -> dict | None:
     if m:
         return {"action": "note", "reply": "Noted.", "command": "", "target": m.group(1).strip()}
 
-    # Open known apps directly (or with "in <dir>")
+    # Media & volume controls
+    if re.search(r"\b(?:volume\s+up|louder|increase\s+volume|turn\s+up\s+(?:the\s+)?volume)\b", clean):
+        return {"action": "media_volume", "reply": "", "command": "volume_up", "target": ""}
+    if re.search(r"\b(?:volume\s+down|quieter|lower\s+volume|decrease\s+volume|turn\s+down\s+(?:the\s+)?volume)\b", clean):
+        return {"action": "media_volume", "reply": "", "command": "volume_down", "target": ""}
+    if clean in ("mute", "mute audio", "mute sound", "mute volume"):
+        return {"action": "media_volume", "reply": "", "command": "mute", "target": ""}
+    if clean in ("unmute", "unmute audio", "unmute sound", "unmute volume"):
+        return {"action": "media_volume", "reply": "", "command": "unmute", "target": ""}
+    if re.match(r"^(?:pause|play|resume)\s+(?:music|media|audio|song|video|playback)$", clean):
+        cmd_k = "pause_media" if clean.startswith("pause") else "play_media"
+        return {"action": "media_volume", "reply": "", "command": cmd_k, "target": ""}
+    if re.match(r"^(?:next|skip)\s+(?:song|track|music|video)$", clean):
+        return {"action": "media_volume", "reply": "", "command": "next_track", "target": ""}
+    if re.match(r"^(?:previous|prev|last)\s+(?:song|track|music|video)$", clean):
+        return {"action": "media_volume", "reply": "", "command": "prev_track", "target": ""}
+
+    # Clipboard reading
+    if re.search(r"\b(?:read\s+clipboard|what\s+did\s+i\s+copy|clipboard\s+contents?)\b", clean):
+        return {"action": "read_clipboard", "reply": "", "command": "", "target": ""}
+
+    # Web search ("search youtube for ...", "search google for ...")
+    m_search = re.match(
+        r"^(?:please\s+)?search\s+(youtube|google|github)\s+(?:for\s+)?(.+)$",
+        raw, flags=re.I,
+    )
+    if m_search:
+        engine = m_search.group(1).lower()
+        q_enc = urllib.parse.quote_plus(m_search.group(2).strip())
+        urls = {
+            "youtube": f"https://www.youtube.com/results?search_query={q_enc}",
+            "google": f"https://www.google.com/search?q={q_enc}",
+            "github": f"https://github.com/search?q={q_enc}",
+        }
+        return {"action": "open_app", "reply": f"Searching {engine}.", "command": "", "target": urls[engine]}
+
+    # Live terminal reading / error fixing / Ctrl+C / clear
+    if re.search(r"\b(?:read|show|check|what(?:'s| is)\s+in)\s+(?:the\s+)?terminal\b", clean):
+        return {"action": "read_terminal", "reply": "", "command": "", "target": ""}
+    if re.search(r"\bfix\s+(?:the\s+)?(?:terminal\s+error|last\s+error|error\s+in\s+terminal)\b", clean):
+        return {"action": "read_terminal", "reply": "", "command": "fix", "target": ""}
+    if re.search(r"\b(?:press\s+ctrl\s*c|control\s+c|ctrl\s+c|stop\s+(?:the\s+)?(?:server|dev\s+server|process))\b", clean):
+        return {"action": "type_terminal", "reply": "Stopping.", "command": "__CTRL_C__", "target": ""}
+    if clean in ("clear terminal", "type clear", "clear"):
+        return {"action": "type_terminal", "reply": "Cleared.", "command": "clear", "target": ""}
+
+    # Run/start/build/test project ("run the project", "run opportune", "start dev server")
+    m_proj = re.match(
+        r"^(?:please\s+)?(?:run|start|build|test)\s+(?:the\s+|this\s+)?(?:(dev\s+server|server|project)|(.+?)\s+project)$",
+        raw, flags=re.I,
+    )
+    if m_proj:
+        verb = raw.split()[0].lower()
+        mode = "test" if verb == "test" else ("build" if verb == "build" else "dev")
+        proj_tgt = _clean_dir_phrase(m_proj.group(2) or "")
+        return {"action": "run_project", "reply": "", "command": mode, "target": proj_tgt}
+
+    # "type <cmd> in <dir> folder"
+    m_type_dir = re.match(
+        r"^(?:please\s+)?(?:can\s+you\s+)?type\s+(.+?)\s+in\s+(?:the\s+)?(.+?)(?:\s+(?:folder|directory|project|terminal)s?)?$",
+        raw, flags=re.I,
+    )
+    if m_type_dir:
+        cmd_part = _strip_terminal_wrapper(m_type_dir.group(1).strip().strip("\"'.,!?"))
+        dir_part = _clean_dir_phrase(m_type_dir.group(2))
+        if dir_part.lower() in ("terminal", "shell", "console"):
+            dir_part = ""
+        cli_hit = _resolve_cli_command(cmd_part)
+        return {
+            "action": "open_terminal",
+            "reply": "",
+            "command": cli_hit or cmd_part,
+            "target": dir_part,
+        }
+
+    # Bare "type <cmd>" -> type directly into live Khonshu terminal window!
+    m_type = re.match(r"^(?:please\s+)?(?:can\s+you\s+)?type\s+(.+)$", raw, flags=re.I)
+    if m_type:
+        typed_cmd = _strip_terminal_wrapper(m_type.group(1).strip().strip("\"'.,!?"))
+        if typed_cmd:
+            cli_hit = _resolve_cli_command(typed_cmd)
+            return {
+                "action": "type_terminal",
+                "reply": "",
+                "command": cli_hit or typed_cmd,
+                "target": "",
+            }
+
+    # Open known apps / web apps / CLI tools directly (before fuzzy directory guessing)
     m = re.match(r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?(.+)$", raw, flags=re.I)
     if m:
         candidate = m.group(1).strip()
+        cli_hit = _resolve_cli_command(candidate)
+        if cli_hit:
+            return {
+                "action": "open_terminal",
+                "reply": f"Starting {cli_hit} in a terminal.",
+                "command": cli_hit,
+                "target": "",
+            }
+        # Support "<dir> open <cli>" or "<cli> in <dir>"
+        in_cli = re.match(r"^(.+?)\s+(?:in|inside|at)\s+(.+)$", candidate, flags=re.I)
+        if in_cli:
+            c_left = _resolve_cli_command(in_cli.group(1))
+            d_right = _clean_dir_phrase(in_cli.group(2))
+            if c_left and d_right:
+                return {
+                    "action": "open_terminal",
+                    "reply": f"Starting {c_left} in {d_right}.",
+                    "command": c_left,
+                    "target": d_right,
+                }
         head = candidate.lower().split()[0]
         known = {
             "firefox", "chrome", "chromium", "code", "vscode", "vs", "zed", "cursor",
             "files", "nautilus", "settings", "calculator", "monitor", "wireshark",
             "slack", "discord", "thunderbird", "spotify", "obsidian", "vlc", "browser",
+            "youtube", "github", "gmail", "google", "chatgpt", "claude", "calendar", "drive",
         }
         if head in known:
             return {"action": "open_app", "reply": "", "command": "", "target": candidate}
-        # If the user just said "open <dir name>" and a directory actually matches, open terminal/dir
-        resolved = _resolve_dir(candidate, cwd)
-        if resolved and not candidate.lower().endswith(("app", "application")):
-            return {"action": "open_terminal", "reply": f"Opening a terminal in {resolved.name}.", "command": "", "target": str(resolved)}
+        # Only open a matching directory when the match is strong and it's not a CLI/command phrase
+        if not re.search(r"\b(?:cli|terminal|command|type|run|folder|directory|app|application)\b",
+                         candidate, flags=re.I):
+            resolved = _resolve_dir(candidate, cwd, allow_empty_cwd=False, min_fuzzy=0.85)
+            if resolved:
+                return {
+                    "action": "open_terminal",
+                    "reply": f"Opening a terminal in {resolved.name}.",
+                    "command": "",
+                    "target": str(resolved),
+                }
 
     return None
 
