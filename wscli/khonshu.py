@@ -1460,10 +1460,331 @@ def _post_fix_intent(text: str, result: dict) -> dict:
         recovered = _target_from_command(command) or _extract_dir_target(text)
         if recovered:
             result["target"] = recovered
+    if action == "open_terminal" and command:
+        cleaned_cmd = _strip_terminal_wrapper(command)
+        cli = _resolve_cli_command(cleaned_cmd)
+        result["command"] = cli or cleaned_cmd
     if action == "run_command" and not command and target:
         if re.search(r"\b(terminal|shell|directory|folder)\b", text, flags=re.I):
             result["action"] = "open_terminal"
     return result
+
+
+_KHONSHU_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_projects",
+            "description": "List project folders in ~/Projects and standard directories.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_directory",
+            "description": "Check if a directory name resolves to an actual local path.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "Directory name or path"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "which_program",
+            "description": "Check if a CLI or GUI executable exists on this workstation.",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "Program or CLI alias"}},
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_terminal",
+            "description": "Open a terminal window, optionally in a directory and/or running a command inside it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "directory": {"type": "string", "description": "Directory name or path (optional)"},
+                    "command": {"type": "string", "description": "Command or CLI tool to start inside the terminal (optional)"},
+                    "reply": {"type": "string", "description": "Short spoken confirmation"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_directory",
+            "description": "Open an explicitly named folder in the file manager.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "directory": {"type": "string", "description": "Exact folder name or path"},
+                    "reply": {"type": "string"},
+                },
+                "required": ["directory"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app",
+            "description": "Launch a GUI application or supported web app (youtube, github, gmail, google, chatgpt, claude) by name.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "reply": {"type": "string"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a Fedora/zsh command (for machine queries, status, processes, disk, git, etc.).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "reply": {"type": "string"},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_dashboard",
+            "description": "Open the Khonshu Workstation dashboard or a specific page.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "page": {"type": "string", "description": "overview, guardian, network, journal, timemachine, heal, khonshu"},
+                    "reply": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_terminal",
+            "description": "Type and execute a command or control key inside the live Khonshu terminal window.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Command to type (or __CTRL_C__ for Ctrl+C)"},
+                    "reply": {"type": "string"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_project",
+            "description": "Detect and run/start/build/test a project in the live terminal.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "directory": {"type": "string", "description": "Project name/path (empty for active project)"},
+                    "mode": {"type": "string", "enum": ["dev", "build", "test"]},
+                    "reply": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_terminal",
+            "description": "Read recent output from the live Khonshu terminal or diagnose errors.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fix_errors": {"type": "boolean"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "media_volume",
+            "description": "Control system volume or active media playback.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "enum": ["volume_up", "volume_down", "mute", "unmute", "play_pause", "next_track", "prev_track"],
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_clipboard",
+            "description": "Read the current Wayland clipboard text.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "suite_tool",
+            "description": "Invoke a built-in workstation action or workspace switch.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "workspace", "guardian_status", "guardian_check",
+                            "network_top", "journal_report", "time_machine_list",
+                            "heal", "screenshot", "note", "stop",
+                        ],
+                    },
+                    "target": {"type": "string", "description": "Workspace name/number or note text"},
+                    "reply": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+]
+
+
+def _route_intent(text: str, cwd: str | None = None, cfg: dict | None = None) -> dict:
+    """Route a user phrase deterministically first, then via Ollama tool-calling."""
+    fast = _fast_intent(text, cwd)
+    if fast is not None:
+        return fast
+    cfg = cfg or config()
+    model = cfg.get("model") or None
+
+    def inspect_fn(name: str, args: dict) -> str | None:
+        if name == "list_projects":
+            root = HOME / "Projects"
+            items = []
+            try:
+                items = sorted(p.name for p in root.iterdir()
+                               if p.is_dir() and not p.name.startswith("."))[:50]
+            except OSError:
+                pass
+            return json.dumps({"projects": items, "standard": ["Desktop", "Documents", "Downloads"]})
+        if name == "find_directory":
+            q = str(args.get("query") or "").strip()
+            found = _resolve_dir(q, cwd, allow_empty_cwd=False) if q else None
+            return str(found) if found else "not found"
+        if name == "which_program":
+            prog = str(args.get("name") or "").strip()
+            cli = _resolve_cli_command(prog)
+            if cli:
+                return f"CLI binary: {cli} -> {which(cli)}"
+            for candidate in _app_binaries(prog):
+                resolved = which(candidate)
+                if resolved:
+                    return f"App binary: {candidate} -> {resolved}"
+            return "not found"
+        return None
+
+    def map_action(name: str, args: dict, content: str) -> dict | None:
+        reply = str(args.get("reply") or content or "").strip()
+        if name == "open_terminal":
+            return {
+                "action": "open_terminal",
+                "reply": reply,
+                "target": str(args.get("directory") or "").strip(),
+                "command": str(args.get("command") or "").strip(),
+            }
+        if name == "open_directory":
+            return {
+                "action": "open_directory",
+                "reply": reply,
+                "target": str(args.get("directory") or "").strip(),
+                "command": "",
+            }
+        if name == "open_app":
+            app_name = str(args.get("name") or "").strip()
+            dir_name = str(args.get("directory") or "").strip()
+            target = f"{app_name} in {dir_name}" if (app_name and dir_name) else app_name
+            return {"action": "open_app", "reply": reply, "target": target, "command": ""}
+        if name == "run_command":
+            return {
+                "action": "run_command",
+                "reply": reply,
+                "command": str(args.get("command") or "").strip(),
+                "target": "",
+            }
+        if name == "open_dashboard":
+            return {
+                "action": "open_dashboard",
+                "reply": reply,
+                "target": str(args.get("page") or "overview").strip(),
+                "command": "",
+            }
+        if name == "type_terminal":
+            return {
+                "action": "type_terminal",
+                "reply": reply,
+                "command": str(args.get("text") or "").strip(),
+                "target": "",
+            }
+        if name == "run_project":
+            return {
+                "action": "run_project",
+                "reply": reply,
+                "command": str(args.get("mode") or "dev").strip(),
+                "target": str(args.get("directory") or "").strip(),
+            }
+        if name == "read_terminal":
+            return {
+                "action": "read_terminal",
+                "reply": reply,
+                "command": "fix" if args.get("fix_errors") else "",
+                "target": "",
+            }
+        if name == "media_volume":
+            return {
+                "action": "media_volume",
+                "reply": reply,
+                "command": str(args.get("command") or "").strip(),
+                "target": "",
+            }
+        if name == "read_clipboard":
+            return {"action": "read_clipboard", "reply": reply, "command": "", "target": ""}
+        if name == "suite_tool":
+            return {
+                "action": str(args.get("action") or "answer").strip(),
+                "reply": reply,
+                "target": str(args.get("target") or "").strip(),
+                "command": "",
+            }
+        return None
+
+    routed = ai.route_with_tools(
+        text, _KHONSHU_TOOLS, inspect_fn, map_action,
+        model=model, context=_context(cwd),
+    )
+    return _post_fix_intent(text, routed)
 
 
 def dispatch(text: str, source: str = "voice", cwd: str | None = None,
@@ -1490,10 +1811,7 @@ def dispatch(text: str, source: str = "voice", cwd: str | None = None,
     if source == "daemon":
         _set_status("thinking", last_heard=text[:300], last_action="thinking")
 
-    result = _fast_intent(text, cwd)
-    if result is None:
-        result = ai.intent(text, model=cfg.get("model") or None, context=_context(cwd))
-        result = _post_fix_intent(text, result)
+    result = _route_intent(text, cwd, cfg)
 
     action = str(result.get("action") or "answer").strip().lower()
     reply = str(result.get("reply") or "").strip()
@@ -2536,11 +2854,7 @@ def cmd(args) -> int:
                         dry_run=bool(getattr(args, "dry_run", False)))
     if action == "intent":
         text = " ".join(getattr(args, "text", []) or [])
-        result = _fast_intent(text, os.getcwd())
-        if result is None:
-            result = _post_fix_intent(
-                text, ai.intent(text, model=config().get("model") or None,
-                                context=_context(os.getcwd())))
+        result = _route_intent(text, os.getcwd())
         print(json.dumps(result, indent=2))
         return 0
     if action == "sources":
